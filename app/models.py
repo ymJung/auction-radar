@@ -23,7 +23,8 @@ class MolitTransactionItem(BaseModel):
 class MolitData(BaseModel):
     """② 국토부 실거래: 그 동네 거래 통째로 받기"""
     dong_name: str = Field(..., description="법정동 명칭")
-    lawd_cd: str = Field(..., description="법정동 코드(5자리)")
+    lawd_cd: str = Field(..., description="법정동 코드(5자리, 시군구 코드)")
+    bjdong_cd: str = Field(default="", description="법정동 코드(10자리, 시도+시군구+법정동 전체 코드)")
     total_tx_count: int = Field(..., description="최근 수집된 동네 전체 거래 건수")
     similar_area_avg_price: int = Field(..., description="동일/유사 면적 실거래 평균가(원)")
     min_deal_price: int = Field(..., description="동네 유사 면적 최저 실거래가(원)")
@@ -99,7 +100,9 @@ class BidRecommendation(BaseModel):
 class AuctionProperty(BaseModel):
     """경매 매물 통합 모델 (권리/점유/미납관리비 + 6대 사이트 데이터 + 낙찰추천)"""
     id: Optional[int] = None
+    court_code: str = Field(default="000210", description="법원코드 (예: 서울중앙지방법원 000210)")
     case_no: str = Field(..., description="사건번호 (예: 2025타경104821)")
+    item_no: int = Field(default=1, description="물건번호 (기본 1, 다중 물건 사건 시 1, 2, ...)")
     court_name: str = Field(..., description="관할법원")
     property_type: str = Field(..., description="물건종류 (아파트/오피스텔/다세대빌라/근린주택)")
     address: str = Field(..., description="소재지 주소")
@@ -108,9 +111,18 @@ class AuctionProperty(BaseModel):
 
     appraisal_price: int = Field(..., description="감정가(원)")
     min_bid_price: int = Field(..., description="최저매각가격(원)")
+    bid_deposit: int = Field(default=0, description="매수신청보증금(입찰보증금, 원)")
     failed_count: int = Field(..., description="유찰 횟수")
     auction_date: str = Field(..., description="매각기일 (YYYY-MM-DD)")
     status: str = Field(default="진행중", description="진행상태 (진행중 / 낙찰 / 유찰)")
+
+    # 이상치 검증(Sanity Check) 플래그 및 경고
+    sanity_check_passed: bool = Field(default=True, description="파싱 데이터 이상치 검증(Sanity Check) 통과 여부")
+    sanity_warnings: List[str] = Field(default_factory=list, description="파싱 이상치 검증 경고 메시지 목록")
+
+    @property
+    def case_with_item_label(self) -> str:
+        return f"{self.case_no} (물건번호 {self.item_no})"
 
     # 핵심 필터 조건 1: 임차인 유무 & 소유자 거주 여부
     has_tenant: bool = Field(..., description="임차인 존재 여부 (False여야 매력 물건)")
@@ -150,7 +162,9 @@ class AuctionProperty(BaseModel):
 class WinningBidRecord(BaseModel):
     """과거 및 실시간 추적된 낙찰 결과 히스토리 (입찰가 추천 학습/통계 및 백테스팅 시뮬레이션용)"""
     id: Optional[int] = None
+    court_code: str = Field(default="000210", description="법원코드")
     case_no: str
+    item_no: int = Field(default=1, description="물건번호")
     court_name: str
     property_type: str
     region_name: str
@@ -199,4 +213,52 @@ class WinningBidRecord(BaseModel):
     would_win_with_aggressive: bool = Field(default=False, description="제시 공격형 입찰가로 실제 1등 낙찰 가능했는지 여부")
     simulation_badge: str = Field(default="", description="과거 입찰 시뮬레이션 핵심 배지")
     simulation_verdict: str = Field(default="", description="과거 입찰 시뮬레이션 상세 분석 코멘트")
+
+
+class CaseSearchHistoryRecord(BaseModel):
+    """사건번호 검색 히스토리 및 이후 경매 진행·유찰·낙찰 상황 추적 레코드"""
+    court_code: str = Field(default="000210", description="관할법원 코드")
+    case_no: str = Field(..., description="사건번호 (예: 2025타경2577)")
+    item_no: int = Field(default=1, description="물건번호")
+    court_name: str = Field(default="", description="관할법원 명칭")
+    address: str = Field(default="", description="소재지 주소")
+    property_type: str = Field(default="아파트", description="물건종류")
+    exclusive_area_m2: float = Field(default=0.0, description="전용면적(㎡)")
+
+    # 최초 검색 시점 스냅샷 및 당시 AI 추천 입찰가
+    appraisal_price: int = Field(default=0, description="감정평가액(원)")
+    initial_min_bid_price: int = Field(default=0, description="최초 검색 당시 최저매각가(원)")
+    initial_failed_count: int = Field(default=0, description="최초 검색 당시 유찰횟수")
+    initial_auction_date: str = Field(default="", description="최초 검색 당시 매각기일")
+    suggested_conservative_bid: int = Field(default=0, description="검색 당시 AI 추천 보수적 입찰가(원)")
+    suggested_optimal_bid: int = Field(default=0, description="검색 당시 AI 추천 적정 입찰가(원)")
+    suggested_aggressive_bid: int = Field(default=0, description="검색 당시 AI 추천 공격형 입찰가(원)")
+    estimated_market_value: int = Field(default=0, description="추정 실거래 시세(원)")
+
+    # 이후 추적·업데이트된 최신 진행 및 낙찰 현황
+    current_status: str = Field(default="진행중", description="현재 상태 (진행중 / 유찰(차기진행) / 낙찰 / 기일변경 / 기일경과)")
+    current_min_bid_price: int = Field(default=0, description="현재 최저매각가(원)")
+    current_failed_count: int = Field(default=0, description="현재 유찰횟수")
+    current_auction_date: str = Field(default="", description="현재(또는 최근) 매각기일")
+
+    # 낙찰(매각) 완료 시 실제 결과 및 AI 추천가 대비 성적표
+    winning_bid_price: Optional[int] = Field(default=None, description="실제 1등 낙찰가(원)")
+    second_bid_price: Optional[int] = Field(default=None, description="실제 2등 차순위 입찰가(원)")
+    winning_bid_ratio_appraisal: Optional[float] = Field(default=None, description="감정가 대비 낙찰가율(%)")
+    winning_bid_ratio_market: Optional[float] = Field(default=None, description="시세 대비 낙찰가율(%)")
+    bidders_count: Optional[int] = Field(default=None, description="응찰자 수")
+    sold_date: Optional[str] = Field(default=None, description="매각(낙찰) 일자")
+
+    would_win_with_optimal: Optional[bool] = Field(default=None, description="당시 추천 적정가로 1등 낙찰 가능 여부")
+    would_beat_2nd_with_optimal: Optional[bool] = Field(default=None, description="당시 추천 적정가로 2등 제침 여부")
+    gap_optimal_vs_winning: Optional[int] = Field(default=None, description="추천 적정가 - 실제 1등 낙찰가 차액(원)")
+    outcome_note: str = Field(default="", description="이후 진행/유찰/낙찰 상황 업데이트 요약 노트")
+
+    # 검색 이력 메타데이터
+    search_count: int = Field(default=1, description="누적 검색/조회 횟수")
+    search_source: str = Field(default="web", description="최근 검색 경로 (web / telegram / api / migrated)")
+    first_searched_at: str = Field(default="", description="최초 검색 일시")
+    last_searched_at: str = Field(default="", description="최근 검색 일시")
+    last_status_synced_at: str = Field(default="", description="최근 낙찰/진행현황 동기화 일시")
+
 

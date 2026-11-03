@@ -12,31 +12,52 @@
 </head>
 <body class="bg-slate-950 text-slate-100 min-h-screen">
   <!-- 상단 네비게이션 -->
-  <header class="border-b border-slate-800 bg-slate-900/90 backdrop-blur sticky top-0 z-30">
-    <div class="max-w-7xl mx-auto px-4 py-4 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-      <div>
-        <div class="flex items-center gap-2.5">
-          <span class="inline-flex items-center justify-center w-9 h-9 rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 font-bold text-lg">⚖️</span>
-          <h1 class="text-xl md:text-2xl font-extrabold tracking-tight text-white">
-            AuctionRadar <span class="text-emerald-400 font-semibold text-base ml-1">매력 경매물건 필터링 & 입찰가 추천 엔진</span>
-          </h1>
+  <header class="border-b border-slate-800 bg-slate-900/95 backdrop-blur sticky top-0 z-30">
+    <div class="max-w-7xl mx-auto px-4 pt-4 pb-3 flex flex-col gap-3">
+      <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+        <div>
+          <div class="flex items-center gap-2.5">
+            <span class="inline-flex items-center justify-center w-9 h-9 rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 font-bold text-lg">⚖️</span>
+            <h1 class="text-xl md:text-2xl font-extrabold tracking-tight text-white">
+              AuctionRadar <span class="text-emerald-400 font-semibold text-base ml-1">매력 경매물건 필터링 & 입찰가 추천 엔진</span>
+            </h1>
+          </div>
+          <p class="text-xs md:text-sm text-slate-400 mt-1">
+            핵심 조건: <strong class="text-emerald-300">임차인 없음 · 소유자 거주 중 · 권리상 하자 없음 · 미납관리비 검증</strong> + <strong class="text-sky-300">6대 부동산 데이터 교차분석 & 낙찰가 추적</strong>
+          </p>
         </div>
-        <p class="text-xs md:text-sm text-slate-400 mt-1">
-          핵심 조건: <strong class="text-emerald-300">임차인 없음 · 소유자 거주 중 · 권리상 하자 없음 · 미납관리비 검증</strong> + <strong class="text-sky-300">6대 부동산 데이터 교차분석 & 낙찰가 추적</strong>
-        </p>
+        <div class="flex flex-wrap items-center gap-2.5">
+          <button onclick="switchMainView('summary')" id="btn-header-summary"
+            class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-sm font-extrabold text-white shadow-lg shadow-emerald-600/25 transition flex items-center gap-1.5">
+            <span>📑</span> <span>간편 요약표 한눈에 보기 ({{ stats.summary_count }})</span>
+          </button>
+          <button onclick="openBulkAiModal(true)" id="btn-bulk-ai"
+            class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-sm font-semibold text-white shadow-lg shadow-indigo-600/25 transition flex items-center gap-1.5">
+            <span>🤖</span> <span>매력 매물 전체 AI 토론용 텍스트 추출</span>
+          </button>
+          <button onclick="runScrapePipeline()" id="btn-scrape"
+            class="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sm font-medium text-slate-200 transition flex items-center gap-1.5">
+            <span>🔄</span> <span>6대 사이트 스크래핑 & 재분석</span>
+          </button>
+          <button onclick="sendTelegramReport()" id="btn-telegram"
+            class="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-sm font-semibold text-white shadow-lg shadow-sky-600/25 transition flex items-center gap-1.5">
+            <span>✈️</span> <span>텔레그램으로 추천 리포트 전송</span>
+          </button>
+        </div>
       </div>
-      <div class="flex flex-wrap items-center gap-2.5">
-        <button onclick="openBulkAiModal(true)" id="btn-bulk-ai"
-          class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-sm font-semibold text-white shadow-lg shadow-indigo-600/25 transition flex items-center gap-1.5">
-          <span>🤖</span> <span>매력 매물 전체 AI 토론용 텍스트 추출</span>
+
+      <!-- 상단 최상위 화면 전환 탭 바 (메인 상세/분석 화면 vs 간편 요약표 화면) -->
+      <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800/80">
+        <button type="button" onclick="switchMainView('main')" id="nav-tab-main"
+          class="px-4 py-2 rounded-xl text-sm font-extrabold bg-emerald-600 text-white shadow-md shadow-emerald-600/25 transition flex items-center gap-2">
+          <span>🏠</span>
+          <span>메인 화면 (정밀분석 · 6대 사이트 상세정보)</span>
         </button>
-        <button onclick="runScrapePipeline()" id="btn-scrape"
-          class="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sm font-medium text-slate-200 transition flex items-center gap-1.5">
-          <span>🔄</span> <span>6대 사이트 스크래핑 & 재분석</span>
-        </button>
-        <button onclick="sendTelegramReport()" id="btn-telegram"
-          class="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-sm font-semibold text-white shadow-lg shadow-sky-600/25 transition flex items-center gap-1.5">
-          <span>✈️</span> <span>텔레그램으로 추천 리포트 전송</span>
+        <button type="button" onclick="switchMainView('summary')" id="nav-tab-summary"
+          class="px-4 py-2 rounded-xl text-sm font-bold bg-slate-800/90 hover:bg-indigo-600/80 text-indigo-200 hover:text-white border border-indigo-500/40 transition flex items-center gap-2">
+          <span>📑</span>
+          <span>간편 요약표 탭 (사건번호 · 경매일 · 위치 · 타입 · 평수 · 최저금액 · 보수적추천가 · 낙찰금액)</span>
+          <span class="px-2 py-0.5 rounded-full text-xs font-extrabold bg-indigo-500/30 text-indigo-200">{{ stats.summary_count }}건</span>
         </button>
       </div>
     </div>
@@ -46,6 +67,162 @@
     <!-- 알림 배너 -->
     <div id="toast-box" class="hidden rounded-xl border p-4 text-sm font-medium"></div>
 
+    <!-- 📑 간편 요약표 탭 화면 (사건번호 / 경매일 / 위치 / 타입 / 평수 / 최저금액 / 추천낙찰가(보수적) / 낙찰금액(지난경우)) -->
+    <section id="summary-table-section" class="hidden rounded-2xl bg-slate-900 border border-indigo-500/40 p-5 md:p-6 space-y-4 shadow-xl">
+      <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 border-b border-slate-800 pb-4">
+        <div>
+          <div class="flex items-center gap-2">
+            <h2 class="text-base md:text-lg font-extrabold text-white flex items-center gap-2">
+              <span>📑</span>
+              <span>경매 물건 간편 요약표 (사건번호 클릭 시 메인 정밀분석 자동완성 & 이동)</span>
+            </h2>
+            <button type="button" onclick="switchMainView('main')"
+              class="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-emerald-300 transition">
+              ← 메인 상세화면으로 돌아가기
+            </button>
+          </div>
+          <p class="text-xs text-slate-400 mt-1">
+            사건번호 · 경매일 · 위치 · 타입(아파트, 오피스텔 등) · 평수 · 최저금액 · 추천낙찰가(보수적) · 낙찰금액(지난경우)을 한눈에 비교합니다. <strong>사건번호를 클릭하면 메인 화면에서 자동완성 및 정밀분석이 실행됩니다.</strong>
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5 text-xs">
+          <button type="button" onclick="filterSummaryRows('all')" id="sum-sub-all"
+            class="sum-sub-btn px-3 py-1.5 rounded-lg font-bold bg-indigo-600 text-white transition">
+            전체 ({{ stats.summary_count }})
+          </button>
+          <button type="button" onclick="filterSummaryRows('apt_off')" id="sum-sub-apt_off"
+            class="sum-sub-btn px-3 py-1.5 rounded-lg font-medium bg-slate-800 text-slate-300 hover:bg-slate-700 border border-slate-700 transition">
+            🏢 아파트·오피스텔만
+          </button>
+          <button type="button" onclick="filterSummaryRows('아파트')" id="sum-sub-아파트"
+            class="sum-sub-btn px-3 py-1.5 rounded-lg font-medium bg-slate-800 text-slate-300 hover:bg-slate-700 border border-slate-700 transition">
+            아파트
+          </button>
+          <button type="button" onclick="filterSummaryRows('오피스텔')" id="sum-sub-오피스텔"
+            class="sum-sub-btn px-3 py-1.5 rounded-lg font-medium bg-slate-800 text-slate-300 hover:bg-slate-700 border border-slate-700 transition">
+            오피스텔
+          </button>
+          <button type="button" onclick="filterSummaryRows('active')" id="sum-sub-active"
+            class="sum-sub-btn px-3 py-1.5 rounded-lg font-medium bg-slate-800 text-emerald-300 hover:bg-slate-700 border border-slate-700 transition">
+            ⏳ 진행중 경매
+          </button>
+          <button type="button" onclick="filterSummaryRows('past')" id="sum-sub-past"
+            class="sum-sub-btn px-3 py-1.5 rounded-lg font-medium bg-slate-800 text-purple-300 hover:bg-slate-700 border border-slate-700 transition">
+            🏁 지난 경매(낙찰)
+          </button>
+          <button type="button" onclick="sendTelegramSummaryTable()" id="btn-telegram-summary"
+            class="px-3.5 py-1.5 rounded-lg font-extrabold bg-sky-600 hover:bg-sky-500 text-white shadow-md shadow-sky-600/25 transition flex items-center gap-1.5 ml-1">
+            <span>✈️</span> <span>현재 요약표 텔레그램 전송</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="overflow-x-auto">
+        <table class="w-full text-left border-collapse text-xs md:text-sm">
+          <thead>
+            <tr class="border-b border-slate-800 text-slate-300 bg-slate-950/90">
+              <th class="py-3 px-3 font-bold">사건번호 (클릭 시 상세분석)</th>
+              <th class="py-3 px-3 font-bold">경매일</th>
+              <th class="py-3 px-3 font-bold">위치</th>
+              <th class="py-3 px-3 font-bold">타입</th>
+              <th class="py-3 px-3 font-bold">평수</th>
+              <th class="py-3 px-3 font-bold text-amber-300">최저금액</th>
+              <th class="py-3 px-3 font-bold text-emerald-300">추천낙찰가 (보수적)</th>
+              <th class="py-3 px-3 font-bold text-sky-300">낙찰금액 (지난경우에)</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-800/80" id="summary-table-tbody">
+            {% for row in summary_rows %}
+            <tr class="summary-table-row hover:bg-slate-800/50 transition"
+                data-prop-type="{{ row.property_type }}"
+                data-is-past="{{ 'true' if row.is_past else 'false' }}"
+                data-case-no="{{ row.case_no }}">
+              <!-- 1. 사건번호 (클릭 링크 -> 메인 분석 자동완성 및 이동) -->
+              <td class="py-3.5 px-3 whitespace-nowrap">
+                <a href="#case-analyzer-section"
+                   onclick="selectCaseFromSummary('{{ row.case_no }}'); return false;"
+                   title="클릭하면 메인 화면 상단 정밀분석기에 '{{ row.case_no }}'을(를) 자동완성하고 상세 정보를 즉시 엽니다"
+                   class="inline-flex items-center gap-1.5 font-extrabold text-indigo-300 hover:text-emerald-300 underline underline-offset-4 decoration-indigo-500/60 hover:decoration-emerald-400 transition">
+                  <span>🔎 {{ row.case_no }}</span>
+                </a>
+                <div class="text-[11px] text-slate-500 mt-0.5">{{ row.court_name }}</div>
+              </td>
+
+              <!-- 2. 경매일 -->
+              <td class="py-3.5 px-3 whitespace-nowrap">
+                <div class="font-semibold text-slate-200">{{ row.auction_date }}</div>
+                {% if row.winning_bid_price %}
+                <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-purple-500/20 text-purple-300 border border-purple-500/30">낙찰완료</span>
+                {% elif row.is_past %}
+                <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-slate-400 border border-slate-700">기일경과</span>
+                {% else %}
+                <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">진행예정</span>
+                {% endif %}
+              </td>
+
+              <!-- 3. 위치 -->
+              <td class="py-3.5 px-3">
+                <button type="button" onclick="selectCaseFromSummary('{{ row.case_no }}')"
+                  class="text-left font-medium text-white hover:text-emerald-300 transition">
+                  {{ row.location }}
+                </button>
+              </td>
+
+              <!-- 4. 타입(아파트, 오피스텔 등) -->
+              <td class="py-3.5 px-3 whitespace-nowrap">
+                {% if '아파트' in row.property_type %}
+                <span class="px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                  {{ row.property_type }}
+                </span>
+                {% elif '오피스텔' in row.property_type %}
+                <span class="px-2.5 py-1 rounded-full text-xs font-bold bg-sky-500/20 text-sky-300 border border-sky-500/40">
+                  {{ row.property_type }}
+                </span>
+                {% else %}
+                <span class="px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                  {{ row.property_type }}
+                </span>
+                {% endif %}
+              </td>
+
+              <!-- 5. 평수 -->
+              <td class="py-3.5 px-3 whitespace-nowrap">
+                <span class="font-bold text-white">{{ row.pyeong }}평</span>
+                <span class="text-xs text-slate-400 ml-0.5">({{ row.exclusive_area_m2 }}㎡)</span>
+              </td>
+
+              <!-- 6. 최저금액 -->
+              <td class="py-3.5 px-3 whitespace-nowrap font-bold text-amber-300">
+                {{ row.min_bid_price | eok_man }}
+              </td>
+
+              <!-- 7. 추천낙찰가(보수적) -->
+              <td class="py-3.5 px-3 whitespace-nowrap">
+                <div class="font-extrabold text-emerald-400">{{ row.conservative_bid | eok_man }}</div>
+                <div class="text-[11px] text-slate-400">적정: {{ row.optimal_bid | eok_man }}</div>
+              </td>
+
+              <!-- 8. 낙찰금액(지난경우에) -->
+              <td class="py-3.5 px-3 whitespace-nowrap">
+                {% if row.winning_bid_price %}
+                <div class="font-extrabold text-sky-300">{{ row.winning_bid_price | eok_man }}</div>
+                {% if row.winning_bid_ratio %}
+                <div class="text-[11px] text-slate-400">감정가 대비 {{ row.winning_bid_ratio }}%</div>
+                {% endif %}
+                {% elif row.is_past %}
+                <span class="text-xs text-slate-400">기일경과 (집계중)</span>
+                {% else %}
+                <span class="text-xs text-slate-500">- (경매 진행중)</span>
+                {% endif %}
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <div id="main-dashboard-container" class="space-y-8">
     <!-- 상단 KPI 요약 카드 -->
     <section class="grid grid-cols-2 md:grid-cols-5 gap-4">
       <div class="rounded-xl bg-slate-900 border border-slate-800 p-4">
@@ -76,7 +253,7 @@
     </section>
 
     <!-- 🔎 경매 사건번호 직접 분석 실행기 (사건번호 입력 → 전체 파이프라인 분석 & AI 토론 텍스트 추출) -->
-    <section class="rounded-2xl bg-gradient-to-r from-slate-900 via-indigo-950/35 to-slate-900 border border-indigo-500/40 p-5 md:p-6 space-y-4 shadow-xl">
+    <section id="case-analyzer-section" class="rounded-2xl bg-gradient-to-r from-slate-900 via-indigo-950/35 to-slate-900 border border-indigo-500/40 p-5 md:p-6 space-y-4 shadow-xl">
       <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div class="space-y-1">
           <div class="flex items-center gap-2">
@@ -171,12 +348,226 @@
       <div id="case-analysis-result-panel" class="hidden pt-3 border-t border-indigo-500/30 space-y-4"></div>
     </section>
 
+    <!-- 🕒 내가 검색한 경매번호 히스토리 & 이후 낙찰·진행 상황 추적 보드 -->
+    <section id="search-history-section" class="rounded-2xl bg-slate-900 border border-slate-800 p-5 md:p-6 space-y-4 shadow-xl">
+      <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 border-b border-slate-800 pb-4">
+        <div class="space-y-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-purple-500/20 text-purple-300 border border-purple-500/40">
+              🕒 Search & Outcome Tracker
+            </span>
+            <h2 class="text-base md:text-lg font-extrabold text-white">
+              내가 검색한 경매번호 히스토리 & 이후 낙찰·진행 상황 자동 추적 ({{ stats.search_history_count }}건)
+            </h2>
+          </div>
+          <p class="text-xs text-slate-400">
+            사건번호로 검색했던 모든 물건의 <strong>검색 당시 AI 추천 입찰가(보수·적정·공격)</strong>를 보존하고, 이후 <strong>추가 유찰 · 매각기일 변동 · 실제 낙찰(매각) 결과 및 추천가 적중 여부</strong>를 실시간 추적·업데이트합니다.
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <button type="button" onclick="filterSearchHistoryRows('all')" id="sh-filter-all"
+            class="sh-filter-btn px-3 py-1.5 rounded-lg font-bold bg-indigo-600 text-white transition">
+            전체 ({{ stats.search_history_count }})
+          </button>
+          <button type="button" onclick="filterSearchHistoryRows('active')" id="sh-filter-active"
+            class="sh-filter-btn px-3 py-1.5 rounded-lg font-medium bg-slate-800 text-emerald-300 hover:bg-slate-700 border border-slate-700 transition">
+            ⏳ 진행·추적중 ({{ stats.searched_active_count }})
+          </button>
+          <button type="button" onclick="filterSearchHistoryRows('sold')" id="sh-filter-sold"
+            class="sh-filter-btn px-3 py-1.5 rounded-lg font-medium bg-slate-800 text-purple-300 hover:bg-slate-700 border border-slate-700 transition">
+            🏆 낙찰완료 ({{ stats.searched_sold_count }})
+          </button>
+          <button type="button" onclick="syncAllSearchedCases()" id="btn-sync-search-history"
+            class="px-3.5 py-1.5 rounded-lg font-extrabold bg-emerald-600 hover:bg-emerald-500 text-white shadow-md shadow-emerald-600/25 transition flex items-center gap-1.5 ml-1">
+            <span>🔄</span> <span>검색사건 전체 낙찰·진행상황 일괄 업데이트</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 수동 낙찰/진행 결과 입력·업데이트 인라인 폼 (버튼 클릭 시 열림) -->
+      <div id="outcome-update-panel" class="hidden rounded-xl bg-slate-950 border border-purple-500/40 p-4 space-y-3">
+        <div class="flex items-center justify-between">
+          <p class="text-xs font-bold text-purple-300" id="outcome-form-title">
+            🏆 사건 개찰/낙찰 결과 또는 차기 기일 업데이트
+          </p>
+          <button type="button" onclick="closeOutcomeUpdateModal()" class="text-xs text-slate-400 hover:text-white">✕ 닫기</button>
+        </div>
+        <input type="hidden" id="out-case-no" />
+        <input type="hidden" id="out-item-no" value="1" />
+        <div class="grid grid-cols-2 md:grid-cols-6 gap-2.5 text-xs">
+          <div>
+            <label class="block text-[11px] text-slate-400 mb-1">진행/개찰 상태</label>
+            <select id="out-status" class="w-full px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white">
+              <option value="낙찰">🏆 낙찰 (매각완료)</option>
+              <option value="유찰(차기진행)">📉 유찰 (차기진행)</option>
+              <option value="진행중">⏳ 진행중</option>
+              <option value="기일변경">📅 기일변경/연기</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-[11px] text-sky-300 font-semibold mb-1">실제 1등 낙찰가(만원)</label>
+            <input id="out-win-price" type="number" placeholder="예: 71850" class="w-full px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+          </div>
+          <div>
+            <label class="block text-[11px] text-amber-300 font-semibold mb-1">2등 차순위가(만원)</label>
+            <input id="out-sec-price" type="number" placeholder="예: 70300 (선택)" class="w-full px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+          </div>
+          <div>
+            <label class="block text-[11px] text-slate-400 mb-1">응찰자 수(명)</label>
+            <input id="out-bidders" type="number" placeholder="예: 11" class="w-full px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+          </div>
+          <div>
+            <label class="block text-[11px] text-slate-400 mb-1">매각/차기기일</label>
+            <input id="out-date" type="text" placeholder="YYYY-MM-DD" class="w-full px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+          </div>
+          <div>
+            <label class="block text-[11px] text-slate-400 mb-1">현재 최저가(만원) / 유찰수</label>
+            <div class="flex gap-1.5">
+              <input id="out-min-bid" type="number" placeholder="최저가(만원)" class="w-2/3 px-2 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+              <input id="out-failed" type="number" placeholder="유찰" class="w-1/3 px-2 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+            </div>
+          </div>
+        </div>
+        <div class="flex items-center justify-between gap-2 pt-1">
+          <input id="out-note" type="text" placeholder="진행/낙찰 메모 (비워두면 자동 생성)" class="flex-1 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white" />
+          <button type="button" onclick="submitOutcomeUpdate()" id="btn-submit-outcome"
+            class="px-4 py-2 rounded-lg bg-purple-600 hover:bg-purple-500 text-xs font-extrabold text-white shadow-md transition">
+            💾 결과 반영 & 낙찰 백테스팅 DB 동시 업데이트
+          </button>
+        </div>
+      </div>
+
+      <div class="overflow-x-auto">
+        <table class="w-full text-left border-collapse text-xs">
+          <thead>
+            <tr class="border-b border-slate-800 text-slate-300 bg-slate-950/90">
+              <th class="py-3 px-3 font-bold">사건번호 [물건번호] / 법원</th>
+              <th class="py-3 px-3 font-bold">소재지 / 물건종류</th>
+              <th class="py-3 px-3 font-bold">감정가 / 최저가 변동</th>
+              <th class="py-3 px-3 font-bold text-emerald-300">🎯 검색 당시 AI 추천 입찰가</th>
+              <th class="py-3 px-3 font-bold text-sky-300">🏁 이후 경매 진행 · 낙찰 현황</th>
+              <th class="py-3 px-3 font-bold text-right">상태 업데이트</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-800/80" id="search-history-tbody">
+            {% for s in search_history %}
+            <tr class="search-history-row hover:bg-slate-800/40 transition align-top"
+                data-is-sold="{{ 'true' if (s.winning_bid_price or s.current_status == '낙찰') else 'false' }}">
+              <td class="py-3 px-3 whitespace-nowrap">
+                <a href="#case-analyzer-section"
+                   onclick="selectCaseFromSummary('{{ s.case_no }}', {{ s.item_no }}); return false;"
+                   class="inline-flex items-center gap-1 font-extrabold text-indigo-300 hover:text-emerald-300 underline underline-offset-4">
+                  <span>🔎 [{{ s.case_no }} (물건번호 {{ s.item_no }})]</span>
+                </a>
+                <div class="text-[11px] text-slate-400 mt-0.5">{{ s.court_name }}</div>
+                <div class="text-[10px] text-slate-500 mt-0.5">조회 {{ s.search_count }}회 · 동기화 {{ s.last_status_synced_at[:10] }}</div>
+              </td>
+
+              <td class="py-3 px-3">
+                <div class="font-semibold text-white">{{ s.address }}</div>
+                <div class="text-[11px] text-slate-400 mt-0.5">
+                  <span class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-medium">{{ s.property_type }}</span>
+                  <span class="ml-1">전용 {{ s.exclusive_area_m2 }}㎡ ({{ (s.exclusive_area_m2 / 3.3058) | round(1) }}평)</span>
+                </div>
+              </td>
+
+              <td class="py-3 px-3 whitespace-nowrap">
+                <div class="text-slate-300">감정가: <strong class="text-white">{{ s.appraisal_price | eok_man }}</strong></div>
+                <div class="text-amber-300 font-bold mt-0.5">
+                  현재 최저가: {{ s.current_min_bid_price | eok_man }} ({{ s.current_failed_count }}회 유찰)
+                </div>
+                {% if s.initial_min_bid_price != s.current_min_bid_price %}
+                <div class="text-[10px] text-rose-300 mt-0.5">
+                  최초 조회 시: {{ s.initial_min_bid_price | eok_man }} → 변동됨
+                </div>
+                {% endif %}
+                <div class="text-[11px] text-slate-400 mt-0.5">매각기일: <strong class="text-slate-200">{{ s.current_auction_date }}</strong></div>
+              </td>
+
+              <td class="py-3 px-3 whitespace-nowrap bg-emerald-950/10">
+                <div class="text-[11px] text-emerald-300 font-semibold">⭐ 적정 추천가</div>
+                <div class="text-sm font-extrabold text-emerald-400">{{ s.suggested_optimal_bid | eok_man }}</div>
+                <div class="text-[11px] text-slate-400 mt-0.5">
+                  보수: {{ s.suggested_conservative_bid | eok_man }}<br/>
+                  공격: <span class="text-amber-300">{{ s.suggested_aggressive_bid | eok_man }}</span>
+                </div>
+              </td>
+
+              <td class="py-3 px-3">
+                {% if s.winning_bid_price %}
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-purple-500/25 text-purple-200 border border-purple-500/40">
+                    🏆 낙찰완료: {{ s.winning_bid_price | eok_man }}
+                  </span>
+                  <span class="text-[11px] text-sky-300 font-semibold">
+                    (감정 {{ s.winning_bid_ratio_appraisal }}% · 응찰 {{ s.bidders_count or '-' }}명)
+                  </span>
+                </div>
+                {% if s.second_bid_price %}
+                <div class="text-[11px] text-amber-200 mt-1">
+                  🥈 2등 차순위가: <strong>{{ s.second_bid_price | eok_man }}</strong>
+                </div>
+                {% endif %}
+                <div class="text-[11px] mt-1">
+                  {% if s.would_win_with_optimal %}
+                  <span class="text-emerald-400 font-bold">🎯 당시 AI 추천 적정가로 1등 낙찰 가능✔ (차액 +{{ s.gap_optimal_vs_winning | eok_man }})</span>
+                  {% elif s.would_beat_2nd_with_optimal %}
+                  <span class="text-sky-300 font-bold">🥈 당시 AI 추천 적정가로 2등(차순위) 제침✔ (1등 대비 -{{ (s.gap_optimal_vs_winning * -1) | eok_man }})</span>
+                  {% elif s.gap_optimal_vs_winning is not none %}
+                  <span class="text-slate-300">📏 실제 낙찰가가 추천 적정가보다 <strong>+{{ (s.gap_optimal_vs_winning * -1) | eok_man }}</strong> 높게 형성</span>
+                  {% endif %}
+                </div>
+                {% else %}
+                <div class="flex items-center gap-1.5">
+                  {% if '유찰' in s.current_status %}
+                  <span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                    📉 {{ s.current_status }}
+                  </span>
+                  {% elif '경과' in s.current_status %}
+                  <span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-800 text-slate-300 border border-slate-700">
+                    ⌛ {{ s.current_status }}
+                  </span>
+                  {% else %}
+                  <span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                    ⏳ {{ s.current_status }}
+                  </span>
+                  {% endif %}
+                </div>
+                <p class="text-[11px] text-slate-300 mt-1">{{ s.outcome_note }}</p>
+                {% endif %}
+              </td>
+
+              <td class="py-3 px-3 whitespace-nowrap text-right">
+                <div class="flex flex-col items-end gap-1.5">
+                  <button type="button"
+                    onclick="syncSingleSearchedCase('{{ s.case_no }}', {{ s.item_no }})"
+                    class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-emerald-300 transition">
+                    🔄 최신현황 동기화
+                  </button>
+                  <button type="button"
+                    onclick="openOutcomeUpdateModal('{{ s.case_no }}', {{ s.item_no }}, {{ (s.winning_bid_price // 10000) if s.winning_bid_price else 0 }}, {{ (s.second_bid_price // 10000) if s.second_bid_price else 0 }}, {{ s.bidders_count or 8 }}, '{{ s.current_auction_date }}', {{ s.current_min_bid_price // 10000 }}, {{ s.current_failed_count }})"
+                    class="px-2.5 py-1 rounded-lg bg-purple-950/60 hover:bg-purple-900/70 border border-purple-500/40 text-[11px] font-semibold text-purple-200 transition">
+                    🏆 낙찰·기일 직접입력
+                  </button>
+                </div>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
     <!-- 필터 탭 -->
     <section class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
       <div class="flex flex-wrap gap-2">
         <button onclick="filterCards('attractive')" id="tab-attractive"
           class="filter-tab px-4 py-2 rounded-lg text-sm font-semibold bg-emerald-600 text-white">
           ✨ 추려낸 매력 매물 ({{ stats.attractive_count }})
+        </button>
+        <button onclick="switchMainView('summary')" id="tab-summary"
+          class="filter-tab px-4 py-2 rounded-lg text-sm font-semibold bg-indigo-950/80 text-indigo-200 border border-indigo-500/50 hover:bg-indigo-900/80">
+          📑 간편 요약표 한눈에 보기 ({{ stats.summary_count }})
         </button>
         <button onclick="filterCards('redev')" id="tab-redev"
           class="filter-tab px-4 py-2 rounded-lg text-sm font-medium bg-slate-900 text-slate-300 border border-slate-800 hover:bg-slate-800">
@@ -204,7 +595,9 @@
     <section class="space-y-6" id="property-list">
       {% for p in all_props %}
       <article
+        id="prop-card-{{ p.case_no }}"
         class="property-card rounded-2xl border {% if p.is_attractive %}border-emerald-500/40 bg-slate-900/90{% else %}border-rose-500/40 bg-slate-900/50 hidden{% endif %} p-6 space-y-5 transition"
+        data-case-no="{{ p.case_no }}"
         data-attractive="{{ 'true' if p.is_attractive else 'false' }}"
         data-redev="{{ 'true' if (p.is_attractive and p.asil.is_redev_zone) else 'false' }}"
         data-zerogap="{{ 'true' if (p.is_attractive and p.official_price.can_zero_gap_invest) else 'false' }}">
@@ -226,7 +619,7 @@
                 {{ p.property_type }}
               </span>
               <span class="px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-800 text-slate-300">
-                {{ p.court_name }} · {{ p.case_no }}
+                {{ p.court_name }} ({{ p.court_code }}) · [{{ p.case_no }} (물건번호 {{ p.item_no }})]
               </span>
               <span class="px-2.5 py-0.5 rounded-full text-xs font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">
                 매각기일 {{ p.auction_date }} ({{ p.failed_count }}회 유찰)
@@ -548,7 +941,13 @@
             <tr class="hover:bg-slate-800/30 align-top">
               <td class="py-3.5 px-3">
                 <div class="text-[11px] text-slate-400">{{ h.sold_date }} · 응찰 {{ h.bidders_count }}명</div>
-                <div class="font-bold text-white mt-0.5">{{ h.case_no }}</div>
+                <div class="font-bold text-white mt-0.5">
+                  <a href="#case-analyzer-section"
+                     onclick="selectCaseFromSummary('{{ h.case_no }}'); return false;"
+                     class="text-indigo-300 hover:text-emerald-300 underline underline-offset-2 transition">
+                    {{ h.case_no }}
+                  </a>
+                </div>
                 <div class="text-slate-300">{{ h.region_name }}</div>
                 <div class="text-[11px] text-slate-400 mt-0.5">
                   {{ h.property_type }} · {{ h.exclusive_area_m2 }}㎡ · {{ h.building_age_years }}년차
@@ -688,6 +1087,7 @@
         </button>
       </div>
     </section>
+    </div>
   </main>
 
   <!-- 🤖 생성형 AI (제미나이 / ChatGPT / Claude) 토론용 상세 텍스트 추출 모달 -->
@@ -899,9 +1299,47 @@
       box.classList.remove('hidden');
     }
 
+    function switchMainView(viewMode) {
+      const summarySec = document.getElementById('summary-table-section');
+      const mainContainer = document.getElementById('main-dashboard-container');
+      const navMain = document.getElementById('nav-tab-main');
+      const navSummary = document.getElementById('nav-tab-summary');
+
+      if (viewMode === 'summary') {
+        if (summarySec) summarySec.classList.remove('hidden');
+        if (mainContainer) mainContainer.classList.add('hidden');
+        if (navMain) {
+          navMain.className = 'px-4 py-2 rounded-xl text-sm font-bold bg-slate-800/90 hover:bg-slate-700 text-slate-300 border border-slate-700 transition flex items-center gap-2';
+        }
+        if (navSummary) {
+          navSummary.className = 'px-4 py-2 rounded-xl text-sm font-extrabold bg-indigo-600 text-white shadow-md shadow-indigo-600/25 transition flex items-center gap-2';
+        }
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } else {
+        if (summarySec) summarySec.classList.add('hidden');
+        if (mainContainer) mainContainer.classList.remove('hidden');
+        if (navMain) {
+          navMain.className = 'px-4 py-2 rounded-xl text-sm font-extrabold bg-emerald-600 text-white shadow-md shadow-emerald-600/25 transition flex items-center gap-2';
+        }
+        if (navSummary) {
+          navSummary.className = 'px-4 py-2 rounded-xl text-sm font-bold bg-slate-800/90 hover:bg-indigo-600/80 text-indigo-200 hover:text-white border border-indigo-500/40 transition flex items-center gap-2';
+        }
+      }
+    }
+
     function filterCards(mode) {
+      if (mode === 'summary') {
+        switchMainView('summary');
+        return;
+      }
+      switchMainView('main');
+
       document.querySelectorAll('.filter-tab').forEach(btn => {
-        btn.className = 'filter-tab px-4 py-2 rounded-lg text-sm font-medium bg-slate-900 text-slate-300 border border-slate-800 hover:bg-slate-800';
+        if (btn.id === 'tab-summary') {
+          btn.className = 'filter-tab px-4 py-2 rounded-lg text-sm font-semibold bg-indigo-950/80 text-indigo-200 border border-indigo-500/50 hover:bg-indigo-900/80';
+        } else {
+          btn.className = 'filter-tab px-4 py-2 rounded-lg text-sm font-medium bg-slate-900 text-slate-300 border border-slate-800 hover:bg-slate-800';
+        }
       });
       const activeBtn = document.getElementById('tab-' + mode);
       if (activeBtn) {
@@ -920,6 +1358,82 @@
         else show = true;
         card.classList.toggle('hidden', !show);
       });
+    }
+
+    let currentSummarySubFilter = 'all';
+
+    function filterSummaryRows(subMode) {
+      currentSummarySubFilter = subMode || 'all';
+      document.querySelectorAll('.sum-sub-btn').forEach(btn => {
+        btn.className = 'sum-sub-btn px-3 py-1.5 rounded-lg font-medium bg-slate-800 text-slate-300 hover:bg-slate-700 border border-slate-700 transition';
+      });
+      const activeSub = document.getElementById('sum-sub-' + subMode);
+      if (activeSub) {
+        activeSub.className = 'sum-sub-btn px-3 py-1.5 rounded-lg font-bold bg-indigo-600 text-white transition';
+      }
+
+      document.querySelectorAll('.summary-table-row').forEach(row => {
+        const pType = row.dataset.propType || '';
+        const isPast = row.dataset.isPast === 'true';
+        let show = true;
+        if (subMode === 'apt_off') {
+          show = pType.includes('아파트') || pType.includes('오피스텔');
+        } else if (subMode === '아파트') {
+          show = pType.includes('아파트');
+        } else if (subMode === '오피스텔') {
+          show = pType.includes('오피스텔');
+        } else if (subMode === 'active') {
+          show = !isPast;
+        } else if (subMode === 'past') {
+          show = isPast;
+        }
+        row.classList.toggle('hidden', !show);
+      });
+    }
+
+    async function sendTelegramSummaryTable() {
+      const btn = document.getElementById('btn-telegram-summary');
+      const origHtml = btn ? btn.innerHTML : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '⏳ 텔레그램 전송 중...';
+      }
+      try {
+        const qs = encodeURIComponent(currentSummarySubFilter || 'all');
+        const res = await fetch(`/api/telegram/send-summary?sub_filter=${qs}`, { method: 'POST' });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+          showToast(`✈️ 텔레그램(@${data.bot_username} → ID: ${data.chat_id})으로 간편 요약표 전송 완료! (텔레그램에서 사건번호 버튼을 누르면 바로 상세분석으로 연결됩니다)`);
+        } else {
+          showToast(`텔레그램 전송 실패: ${data.detail || data.error}`, true);
+        }
+      } catch (e) {
+        showToast('간편 요약표 텔레그램 전송 중 네트워크 오류가 발생했습니다.', true);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.innerHTML = origHtml || '<span>✈️</span> <span>현재 요약표 텔레그램 전송</span>';
+        }
+      }
+    }
+
+    function selectCaseFromSummary(caseNo, itemNo) {
+      // 1) 메인 상세 화면으로 전환
+      switchMainView('main');
+      filterCards('all');
+
+      // 2) 상단 사건번호 정밀 분석 입력창에 사건번호 자동완성
+      const inputEl = document.getElementById('analyze-case-input');
+      if (inputEl) {
+        inputEl.value = (itemNo && itemNo > 1) ? `${caseNo} (물건번호 ${itemNo})` : caseNo;
+      }
+
+      // 3) 메인 상단 정밀 분석 실행기 영역으로 스크롤 이동 후 즉시 분석/상세정보 오픈
+      const analyzerSec = document.getElementById('case-analyzer-section');
+      if (analyzerSec) {
+        analyzerSec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      runCaseAnalysis(false);
     }
 
     async function runScrapePipeline() {
@@ -1496,6 +2010,7 @@
                   <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-800 text-slate-200">${p.property_type}</span>
                   <span class="px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-800 text-slate-300">${p.court_name} · ${p.case_no}</span>
                   <span class="px-2.5 py-0.5 rounded-full text-xs font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">매각기일 ${p.auction_date} (${p.failed_count}회 유찰)</span>
+                  ${p.winning_bid_price ? `<span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-purple-500/20 text-purple-300 border border-purple-500/40">🏆 실제 낙찰가 ${formatEokManJs(p.winning_bid_price)}</span>` : ''}
                 </div>
                 <h3 class="text-lg md:text-xl font-extrabold text-white">${p.address}</h3>
                 <p class="text-xs text-slate-400">전용면적 <strong>${p.exclusive_area_m2}㎡</strong> (약 ${pyeong}평) · 대지권 <strong>${p.land_share_m2}㎡</strong></p>
@@ -1608,6 +2123,133 @@
           </div>
         </div>
       `;
+    }
+
+    // 검색 사건 히스토리 필터링 (all / active / sold)
+    function filterSearchHistoryRows(mode) {
+      document.querySelectorAll('.sh-filter-btn').forEach(btn => {
+        btn.className = 'sh-filter-btn px-3 py-1.5 rounded-lg font-medium bg-slate-800 text-slate-300 hover:bg-slate-700 border border-slate-700 transition';
+      });
+      const activeBtn = document.getElementById('sh-filter-' + mode);
+      if (activeBtn) {
+        activeBtn.className = 'sh-filter-btn px-3 py-1.5 rounded-lg font-bold bg-indigo-600 text-white transition';
+      }
+      document.querySelectorAll('.search-history-row').forEach(row => {
+        const isSold = row.getAttribute('data-is-sold') === 'true';
+        if (mode === 'all') row.classList.remove('hidden');
+        else if (mode === 'sold') row.classList.toggle('hidden', !isSold);
+        else if (mode === 'active') row.classList.toggle('hidden', isSold);
+      });
+    }
+
+    // 검색 사건 전체 낙찰·진행상황 일괄 동기화
+    async function syncAllSearchedCases() {
+      const btn = document.getElementById('btn-sync-search-history');
+      const origHtml = btn ? btn.innerHTML : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '<span>⏳</span> <span>전체 검색사건 진행·낙찰현황 동기화 중...</span>';
+      }
+      try {
+        const res = await fetch('/api/search-history/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enable_network: true }),
+        });
+        const data = await res.json();
+        if (data.ok) {
+          showToast(`✅ 검색 사건 ${data.synced_count}건의 최신 진행·낙찰 현황 업데이트 완료! (낙찰 완료 ${data.sold_count}건 / 진행 중 ${data.active_count}건)`, true);
+          setTimeout(() => window.location.reload(), 900);
+        } else {
+          showToast('❌ 동기화 중 오류가 발생했습니다.', false);
+        }
+      } catch (e) {
+        showToast('❌ 서버 통신 오류: ' + e, false);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.innerHTML = origHtml;
+        }
+      }
+    }
+
+    // 개별 검색 사건 최신 상태 동기화
+    async function syncSingleSearchedCase(caseNo, itemNo) {
+      showToast(`🔄 [${caseNo} (물건번호 ${itemNo})] 최신 매각기일 및 낙찰/유찰 여부를 조회 중입니다...`, true);
+      try {
+        const res = await fetch('/api/search-history/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ case_no: caseNo, item_no: itemNo, enable_network: true }),
+        });
+        const data = await res.json();
+        if (data.ok) {
+          showToast(`✅ [${caseNo} (물건번호 ${itemNo})] 최신 진행·낙찰 현황 동기화 완료!`, true);
+          setTimeout(() => window.location.reload(), 800);
+        }
+      } catch (e) {
+        showToast('❌ 동기화 실패: ' + e, false);
+      }
+    }
+
+    function openOutcomeUpdateModal(caseNo, itemNo, winMan, secMan, bidders, auctionDate, minBidMan, failedCnt) {
+      const panel = document.getElementById('outcome-update-panel');
+      document.getElementById('outcome-form-title').textContent = `🏆 [${caseNo} (물건번호 ${itemNo})] 개찰/낙찰 결과 또는 차기 기일 업데이트`;
+      document.getElementById('out-case-no').value = caseNo;
+      document.getElementById('out-item-no').value = itemNo;
+      document.getElementById('out-win-price').value = winMan > 0 ? winMan : '';
+      document.getElementById('out-sec-price').value = secMan > 0 ? secMan : '';
+      document.getElementById('out-bidders').value = bidders || 8;
+      document.getElementById('out-date').value = auctionDate || '';
+      document.getElementById('out-min-bid').value = minBidMan || '';
+      document.getElementById('out-failed').value = failedCnt;
+      document.getElementById('out-note').value = '';
+      panel.classList.remove('hidden');
+      panel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+
+    function closeOutcomeUpdateModal() {
+      document.getElementById('outcome-update-panel').classList.add('hidden');
+    }
+
+    async function submitOutcomeUpdate() {
+      const caseNo = document.getElementById('out-case-no').value;
+      const itemNo = parseInt(document.getElementById('out-item-no').value || '1', 10);
+      const status = document.getElementById('out-status').value;
+      const winMan = parseInt(document.getElementById('out-win-price').value || '0', 10);
+      const secMan = parseInt(document.getElementById('out-sec-price').value || '0', 10);
+      const bidders = parseInt(document.getElementById('out-bidders').value || '8', 10);
+      const dt = document.getElementById('out-date').value.trim();
+      const minBidMan = parseInt(document.getElementById('out-min-bid').value || '0', 10);
+      const failedCnt = parseInt(document.getElementById('out-failed').value || '0', 10);
+      const note = document.getElementById('out-note').value.trim();
+
+      const payload = {
+        case_no: caseNo,
+        item_no: itemNo,
+        status: status,
+        winning_bid_price: winMan > 0 ? winMan * 10000 : null,
+        second_bid_price: secMan > 0 ? secMan * 10000 : null,
+        bidders_count: bidders > 0 ? bidders : null,
+        sold_date: dt || null,
+        auction_date: dt || null,
+        min_bid_price: minBidMan > 0 ? minBidMan * 10000 : null,
+        failed_count: !isNaN(failedCnt) ? failedCnt : null,
+        outcome_note: note || null,
+      };
+
+      const res = await fetch('/api/search-history/update-outcome', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        showToast(`✅ [${caseNo} (물건번호 ${itemNo})] 진행·낙찰 현황 및 백테스팅 DB 반영 완료!`, true);
+        setTimeout(() => window.location.reload(), 800);
+      } else {
+        showToast('❌ 결과 업데이트 실패', false);
+      }
     }
   </script>
 </body>
