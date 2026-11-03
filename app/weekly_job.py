@@ -2,7 +2,12 @@ import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app.database import reverify_and_sync_all_stored_properties, save_pipeline_results
+from app.database import (
+    load_winning_history,
+    reverify_and_sync_all_stored_properties,
+    save_pipeline_results,
+    sync_searched_cases_auction_status,
+)
 from app.scrapers.pipeline import run_scraping_and_analysis_pipeline
 from app.telegram_notifier import send_telegram_report
 
@@ -20,6 +25,8 @@ async def run_weekly_scrape_and_notify(trigger_source: str = "cron") -> dict:
     props, history = run_scraping_and_analysis_pipeline()
     save_pipeline_results(props, history)
     all_synced = reverify_and_sync_all_stored_properties(enable_network=True)
+    sync_searched_cases_auction_status(enable_network=True)
+    history = load_winning_history()
     attractive = [p for p in all_synced if p.is_attractive]
 
     tg_res = await send_telegram_report(attractive, history)

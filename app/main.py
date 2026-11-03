@@ -1,3 +1,4 @@
+from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -20,14 +21,17 @@ from app.database import (
     ensure_seeded,
     get_or_analyze_property_by_case_no,
     load_all_properties,
+    load_case_search_history,
     load_property_by_case_no,
     load_winning_history,
     load_winning_record_by_case_no,
     record_new_winning_bid,
     reverify_and_sync_all_stored_properties,
     save_pipeline_results,
+    sync_searched_cases_auction_status,
+    update_searched_case_outcome,
 )
-from app.models import AuctionProperty, WinningBidRecord
+from app.models import AuctionProperty, CaseSearchHistoryRecord, WinningBidRecord
 from app.scrapers.parsers import normalize_case_no
 from app.scrapers.pipeline import (
     build_pipeline_execution_steps,
@@ -41,6 +45,7 @@ from app.telegram_notifier import (
     format_eok_man,
     send_telegram_case_analysis,
     send_telegram_report,
+    send_telegram_summary_table,
 )
 from app.weekly_job import run_weekly_scrape_and_notify
 
@@ -64,6 +69,7 @@ class BidSimulationRequest(BaseModel):
 
 class CaseAnalyzeRequest(BaseModel):
     case_no: str
+    item_no: Optional[int] = None
     send_telegram: bool = False
     force_reanalyze: bool = True
     court_name: Optional[str] = None
@@ -78,6 +84,7 @@ class CaseAnalyzeRequest(BaseModel):
     unpaid_mgmt_fee: Optional[int] = None
     is_redev_zone: Optional[bool] = None
     built_year: Optional[int] = None
+    total_floors: Optional[int] = None
     strategies: Optional[List[str]] = None
     available_cash: Optional[int] = None
 
@@ -100,6 +107,26 @@ class NewWinningBidInput(BaseModel):
     second_bid_price: int = 0
     bidders_count: int = 8
     sold_date: str = "2026-10-17"
+
+
+class SearchHistorySyncRequest(BaseModel):
+    case_no: Optional[str] = None
+    item_no: Optional[int] = None
+    enable_network: bool = True
+
+
+class SearchedCaseOutcomeUpdateRequest(BaseModel):
+    case_no: str
+    item_no: int = 1
+    status: str = "낙찰"
+    winning_bid_price: Optional[int] = None
+    second_bid_price: Optional[int] = None
+    bidders_count: Optional[int] = None
+    sold_date: Optional[str] = None
+    min_bid_price: Optional[int] = None
+    failed_count: Optional[int] = None
+    auction_date: Optional[str] = None
+    outcome_note: Optional[str] = None
 
 
 @app.on_event("startup")
@@ -128,6 +155,107 @@ async def get_cron_status() -> Dict[str, Any]:
     }
 
 
+def build_summary_rows(
+    all_props: List[AuctionProperty],
+    history: List[WinningBidRecord],
+) -> List[Dict[str, Any]]:
+    """
+    간편 요약 탭용 통합 행 데이터 생성:
+    사건번호 / 경매일 / 위치 / 타입(아파트, 오피스텔 등) / 평수 / 최저금액 / 추천낙찰가(보수적) / 낙찰금액(지난경우에)
+    """
+    today_str = date.today().isoformat()
+    history_by_case: Dict[str, WinningBidRecord] = {
+        normalize_case_no(h.case_no): h for h in history
+    }
+    rows: List[Dict[str, Any]] = []
+    seen_cases: set[str] = set()
+
+    for p in all_props:
+        norm_c = normalize_case_no(p.case_no)
+        seen_cases.add(norm_c)
+        matched_h = history_by_case.get(norm_c)
+
+        auction_dt = matched_h.sold_date if matched_h else p.auction_date
+        win_price = (
+            p.winning_bid_price
+            if p.winning_bid_price
+            else (matched_h.winning_bid_price if matched_h else None)
+        )
+        win_ratio = (
+            p.winning_bid_ratio
+            if p.winning_bid_ratio
+            else (matched_h.winning_bid_ratio_appraisal if matched_h else None)
+        )
+        cons_bid = (
+            p.recommendation.conservative_bid
+            if p.recommendation
+            else (matched_h.suggested_conservative_bid if matched_h else p.min_bid_price)
+        )
+        opt_bid = (
+            p.recommendation.optimal_bid
+            if p.recommendation
+            else (matched_h.suggested_optimal_bid if matched_h else p.min_bid_price)
+        )
+        is_past = bool(win_price is not None or p.status == "낙찰" or auction_dt < today_str)
+        pyeong = round(p.exclusive_area_m2 / 3.3058, 1)
+
+        rows.append(
+            {
+                "court_code": p.court_code,
+                "case_no": p.case_no,
+                "item_no": p.item_no,
+                "case_with_item": f"{p.case_no} (물건번호 {p.item_no})",
+                "court_name": p.court_name,
+                "auction_date": auction_dt,
+                "location": p.address,
+                "property_type": p.property_type,
+                "exclusive_area_m2": p.exclusive_area_m2,
+                "pyeong": pyeong,
+                "min_bid_price": p.min_bid_price,
+                "conservative_bid": cons_bid,
+                "optimal_bid": opt_bid,
+                "winning_bid_price": win_price,
+                "winning_bid_ratio": win_ratio,
+                "is_past": is_past,
+                "is_attractive": p.is_attractive,
+                "attractiveness_score": p.attractiveness_score,
+                "status": "낙찰완료" if win_price else ("기일경과" if is_past else "진행중"),
+            }
+        )
+
+    for h in history:
+        norm_c = normalize_case_no(h.case_no)
+        if norm_c in seen_cases:
+            continue
+        seen_cases.add(norm_c)
+        pyeong = round(h.exclusive_area_m2 / 3.3058, 1)
+        rows.append(
+            {
+                "court_code": h.court_code,
+                "case_no": h.case_no,
+                "item_no": h.item_no,
+                "case_with_item": f"{h.case_no} (물건번호 {h.item_no})",
+                "court_name": h.court_name,
+                "auction_date": h.sold_date,
+                "location": h.region_name,
+                "property_type": h.property_type,
+                "exclusive_area_m2": h.exclusive_area_m2,
+                "pyeong": pyeong,
+                "min_bid_price": h.min_bid_price,
+                "conservative_bid": h.suggested_conservative_bid,
+                "optimal_bid": h.suggested_optimal_bid,
+                "winning_bid_price": h.winning_bid_price,
+                "winning_bid_ratio": h.winning_bid_ratio_appraisal,
+                "is_past": True,
+                "is_attractive": True,
+                "attractiveness_score": 88,
+                "status": "낙찰완료",
+            }
+        )
+
+    return rows
+
+
 @app.get("/", response_class=HTMLResponse)
 async def dashboard(request: Request) -> HTMLResponse:
     ensure_seeded()
@@ -135,6 +263,10 @@ async def dashboard(request: Request) -> HTMLResponse:
     attractive_props = [p for p in all_props if p.is_attractive]
     rejected_props = [p for p in all_props if not p.is_attractive]
     history = load_winning_history()
+    search_history = load_case_search_history()
+    summary_rows = build_summary_rows(all_props, history)
+    searched_sold_count = sum(1 for s in search_history if s.winning_bid_price or s.current_status == "낙찰")
+    searched_active_count = len(search_history) - searched_sold_count
 
     avg_market_ratio = (
         round(sum(h.winning_bid_ratio_market for h in history) / len(history), 1)
@@ -173,11 +305,18 @@ async def dashboard(request: Request) -> HTMLResponse:
     return templates.TemplateResponse(
         request=request,
         name="index.html",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
         context={
             "all_props": all_props,
             "attractive_props": attractive_props,
             "rejected_props": rejected_props,
             "history": history,
+            "search_history": search_history,
+            "summary_rows": summary_rows,
             "stats": {
                 "total_count": len(all_props),
                 "attractive_count": len(attractive_props),
@@ -185,6 +324,10 @@ async def dashboard(request: Request) -> HTMLResponse:
                 "zero_gap_count": zero_gap_count,
                 "redev_count": redev_count,
                 "history_count": len(history),
+                "search_history_count": len(search_history),
+                "searched_sold_count": searched_sold_count,
+                "searched_active_count": searched_active_count,
+                "summary_count": len(summary_rows),
                 "avg_market_ratio": avg_market_ratio,
                 "avg_appraisal_ratio": avg_appraisal_ratio,
                 "avg_suggested_profit": avg_suggested_profit,
@@ -196,6 +339,22 @@ async def dashboard(request: Request) -> HTMLResponse:
             },
         },
     )
+
+
+@app.get("/api/summary")
+async def get_summary_table() -> Dict[str, Any]:
+    """
+    간편 요약 탭용 전체 물건(진행중 + 과거 낙찰) 리스트 반환
+    """
+    ensure_seeded()
+    all_props = load_all_properties(attractive_only=False)
+    history = load_winning_history()
+    rows = build_summary_rows(all_props, history)
+    return {
+        "ok": True,
+        "count": len(rows),
+        "items": rows,
+    }
 
 
 @app.get("/api/properties", response_model=List[AuctionProperty])
@@ -222,6 +381,10 @@ async def get_funding_strategies() -> Dict[str, Any]:
 @app.get("/api/properties/{case_no}/ai-text")
 async def get_property_ai_discussion_text(
     case_no: str,
+    item_no: Optional[int] = Query(
+        default=None,
+        description="물건번호 (병합/다중 물건 사건 구분용, 예: 1, 2)",
+    ),
     include_prompt: bool = Query(
         default=True,
         description="제미나이 등 생성형 AI 역할/질문 프롬프트 포함 여부",
@@ -243,7 +406,8 @@ async def get_property_ai_discussion_text(
     norm_case = normalize_case_no(case_no)
     if not norm_case:
         raise HTTPException(status_code=400, detail="유효한 사건번호를 입력해주세요.")
-    prop = get_or_analyze_property_by_case_no(norm_case)
+    overrides = {"item_no": item_no} if item_no is not None else None
+    prop = get_or_analyze_property_by_case_no(case_no, overrides=overrides)
     liquidity = evaluate_funding_strategies(
         prop, strategies=strategies, available_cash=available_cash
     )
@@ -255,7 +419,10 @@ async def get_property_ai_discussion_text(
     )
     return {
         "ok": True,
+        "court_code": prop.court_code,
         "case_no": prop.case_no,
+        "item_no": prop.item_no,
+        "case_with_item": f"{prop.case_no} (물건번호 {prop.item_no})",
         "address": prop.address,
         "property_type": prop.property_type,
         "is_attractive": prop.is_attractive,
@@ -324,6 +491,7 @@ async def analyze_case_endpoint(payload: CaseAnalyzeRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="유효한 사건번호를 입력해주세요. (예: 2025타경 2768)")
 
     overrides = {
+        "item_no": payload.item_no,
         "court_name": payload.court_name,
         "address": payload.address,
         "property_type": payload.property_type,
@@ -336,9 +504,10 @@ async def analyze_case_endpoint(payload: CaseAnalyzeRequest) -> Dict[str, Any]:
         "unpaid_mgmt_fee": payload.unpaid_mgmt_fee,
         "is_redev_zone": payload.is_redev_zone,
         "built_year": payload.built_year,
+        "total_floors": payload.total_floors,
     }
     prop = get_or_analyze_property_by_case_no(
-        norm_case,
+        payload.case_no,
         overrides=overrides,
         force_reanalyze=payload.force_reanalyze,
     )
@@ -354,7 +523,10 @@ async def analyze_case_endpoint(payload: CaseAnalyzeRequest) -> Dict[str, Any]:
 
     return {
         "ok": True,
+        "court_code": prop.court_code,
         "case_no": prop.case_no,
+        "item_no": prop.item_no,
+        "case_with_item": f"{prop.case_no} (물건번호 {prop.item_no})",
         "pipeline_steps": build_pipeline_execution_steps(prop),
         "property": prop.model_dump(),
         "liquidity_analysis": liquidity,
@@ -374,11 +546,84 @@ async def get_winning_history() -> List[WinningBidRecord]:
     return load_winning_history()
 
 
+@app.get("/api/search-history")
+async def get_case_search_history() -> Dict[str, Any]:
+    """
+    사건번호로 검색했던 모든 경매 매물의 히스토리 및 이후 진행/유찰/낙찰 상황 추적 목록을 반환합니다.
+    """
+    ensure_seeded()
+    records = load_case_search_history()
+    sold_cnt = sum(1 for r in records if r.winning_bid_price or r.current_status == "낙찰")
+    return {
+        "ok": True,
+        "count": len(records),
+        "sold_count": sold_cnt,
+        "active_count": len(records) - sold_cnt,
+        "items": [r.model_dump() for r in records],
+    }
+
+
+@app.post("/api/search-history/sync")
+async def sync_case_search_history_endpoint(
+    payload: Optional[SearchHistorySyncRequest] = None,
+) -> Dict[str, Any]:
+    """
+    검색 히스토리에 등록된 전체 사건(또는 특정 사건번호)의 이후 경매 진행 현황(추가 유찰, 최저가 변경, 매각기일, 낙찰 결과)을
+    재수집·동기화하여 업데이트하고 최신 목록을 반환합니다.
+    """
+    ensure_seeded()
+    req = payload or SearchHistorySyncRequest()
+    records = sync_searched_cases_auction_status(
+        case_no=req.case_no,
+        item_no=req.item_no,
+        enable_network=req.enable_network,
+    )
+    sold_cnt = sum(1 for r in records if r.winning_bid_price or r.current_status == "낙찰")
+    return {
+        "ok": True,
+        "synced_count": len(records),
+        "sold_count": sold_cnt,
+        "active_count": len(records) - sold_cnt,
+        "items": [r.model_dump() for r in records],
+    }
+
+
+@app.post("/api/search-history/update-outcome")
+async def update_searched_case_outcome_endpoint(
+    payload: SearchedCaseOutcomeUpdateRequest,
+) -> Dict[str, Any]:
+    """
+    특정 검색 사건의 이후 개찰/낙찰 결과(실제 1등 낙찰가, 2등 차순위 입찰가, 응찰자 수, 매각일자) 또는
+    추가 유찰(차기 최저매각가, 유찰횟수, 차기 매각기일)을 반영하여
+    검색 히스토리·매물 DB·낙찰 백테스팅 DB 3곳에 동시 업데이트합니다.
+    """
+    ensure_seeded()
+    updated = update_searched_case_outcome(
+        case_no=payload.case_no,
+        item_no=payload.item_no,
+        status=payload.status,
+        winning_bid_price=payload.winning_bid_price,
+        second_bid_price=payload.second_bid_price,
+        bidders_count=payload.bidders_count,
+        sold_date=payload.sold_date,
+        min_bid_price=payload.min_bid_price,
+        failed_count=payload.failed_count,
+        auction_date=payload.auction_date,
+        outcome_note=payload.outcome_note,
+    )
+    return {
+        "ok": True,
+        "record": updated.model_dump(),
+    }
+
+
 @app.post("/api/scrape")
 async def trigger_scrape_and_analyze(send_telegram: bool = False) -> Dict[str, Any]:
     props, history = run_scraping_and_analysis_pipeline()
     save_pipeline_results(props, history)
     all_synced = reverify_and_sync_all_stored_properties(enable_network=True)
+    searched_synced = sync_searched_cases_auction_status(enable_network=True)
+    history = load_winning_history()
     attractive = [p for p in all_synced if p.is_attractive]
 
     tg_result: Optional[Dict[str, Any]] = None
@@ -390,6 +635,7 @@ async def trigger_scrape_and_analyze(send_telegram: bool = False) -> Dict[str, A
         "total_scraped": len(all_synced),
         "attractive_count": len(attractive),
         "history_count": len(history),
+        "search_history_count": len(searched_synced),
         "telegram": tg_result,
     }
 
@@ -403,6 +649,20 @@ async def trigger_telegram_notification(request: Request) -> Dict[str, Any]:
     result = await send_telegram_report(attractive, history, dashboard_url=base_url)
     if not result.get("ok"):
         raise HTTPException(status_code=500, detail=result.get("error", "전송 실패"))
+    return result
+
+
+@app.post("/api/telegram/send-summary")
+async def trigger_telegram_summary_notification(
+    sub_filter: str = Query(
+        default="all",
+        description="요약표 필터 (all / apt_off / 아파트 / 오피스텔 / active / past)",
+    ),
+) -> Dict[str, Any]:
+    ensure_seeded()
+    result = await send_telegram_summary_table(sub_filter=sub_filter)
+    if not result.get("ok"):
+        raise HTTPException(status_code=500, detail=result.get("error", "요약표 텔레그램 전송 실패"))
     return result
 
 

@@ -1,3 +1,4 @@
+from datetime import date
 import asyncio
 import html
 import os
@@ -16,13 +17,15 @@ from app.database import (
     ensure_seeded,
     get_or_analyze_property_by_case_no,
     load_all_properties,
+    load_case_search_history,
     load_property_by_case_no,
     load_winning_history,
     load_winning_record_by_case_no,
     save_pipeline_results,
+    sync_searched_cases_auction_status,
 )
-from app.models import AuctionProperty, WinningBidRecord
-from app.scrapers.parsers import normalize_case_no
+from app.models import AuctionProperty, CaseSearchHistoryRecord, WinningBidRecord
+from app.scrapers.parsers import format_case_with_item, normalize_case_no
 from app.scrapers.pipeline import run_scraping_and_analysis_pipeline
 
 
@@ -38,6 +41,46 @@ def format_eok_man(amount_won: int) -> str:
     return f"{man:,}만원"
 
 
+def split_text_into_chunks(text: str, max_chunk_size: int = 3400) -> List[str]:
+    """
+    긴 텍스트를 마크다운 단락(\\n\\n) 또는 줄바꿈(\\n) 단위로
+    max_chunk_size를 넘지 않도록 자연스럽게 분할합니다.
+    """
+    if len(text) <= max_chunk_size:
+        return [text]
+
+    chunks: List[str] = []
+    current_chunk: List[str] = []
+    current_len = 0
+
+    paragraphs = text.split("\n\n")
+    for para in paragraphs:
+        if len(para) > max_chunk_size:
+            lines = para.split("\n")
+            for line in lines:
+                if current_len + len(line) + 1 > max_chunk_size:
+                    if current_chunk:
+                        chunks.append("\n".join(current_chunk).strip())
+                        current_chunk = []
+                        current_len = 0
+                current_chunk.append(line)
+                current_len += len(line) + 1
+        else:
+            if current_len + len(para) + 2 > max_chunk_size:
+                if current_chunk:
+                    chunks.append("\n\n".join(current_chunk).strip())
+                    current_chunk = []
+                    current_len = 0
+            current_chunk.append(para)
+            current_len += len(para) + 2
+
+    if current_chunk:
+        chunks.append("\n\n".join(current_chunk).strip())
+
+    return [c for c in chunks if c.strip()]
+
+
+
 def get_bot2_credentials() -> tuple[str, str]:
     if HOME_ENV_PATH.exists():
         load_dotenv(HOME_ENV_PATH, override=True)
@@ -50,6 +93,9 @@ def build_main_menu_keyboard() -> Dict[str, Any]:
     """텔레그램 인라인 버튼 메인 메뉴"""
     return {
         "inline_keyboard": [
+            [
+                {"text": "📑 간편 요약표 한눈에 보기 (평수·보수적추천가·낙찰가)", "callback_data": "sumtab:all"},
+            ],
             [
                 {"text": "🔎 사건번호 조회 안내 (예: 2025타경 2768)", "callback_data": "menu:lookup_help"},
                 {"text": "⚡ 2025타경2768 즉시분석", "callback_data": "prop:2025타경2768"},
@@ -76,13 +122,158 @@ def build_persistent_reply_keyboard() -> Dict[str, Any]:
     """채팅창 하단 고정 앱 버튼 (ReplyKeyboardMarkup)"""
     return {
         "keyboard": [
-            [{"text": "🔎 사건번호 조회 안내"}, {"text": "2025타경 2768"}, {"text": "✨ 매력 매물 목록"}],
+            [{"text": "📑 간편 요약표"}, {"text": "🔎 사건번호 조회 안내"}, {"text": "✨ 매력 매물 목록"}],
             [{"text": "🔥 재개발 매물"}, {"text": "💎 보증보험 126% 매물"}, {"text": "📊 낙찰가율 추적 DB"}],
-            [{"text": "🔄 즉시 재스크래핑"}, {"text": "🏠 메인 메뉴"}],
+            [{"text": "2025타경 2768"}, {"text": "🔄 즉시 재스크래핑"}, {"text": "🏠 메인 메뉴"}],
         ],
         "resize_keyboard": True,
         "is_persistent": True,
     }
+
+
+def build_summary_table_view(sub_filter: str = "all") -> tuple[str, Dict[str, Any]]:
+    """
+    간편 요약표 (사건번호 / 경매일 / 위치 / 타입(아파트,오피스텔) / 평수 / 최저금액 / 추천낙찰가(보수적) / 낙찰금액(지난경우에))
+    텔레그램 메시지 및 사건번호 즉시 상세분석 이동 버튼 생성
+    """
+    ensure_seeded()
+    all_props = load_all_properties(attractive_only=False)
+    history = load_winning_history()
+    today_str = date.today().isoformat()
+    history_by_case: Dict[str, WinningBidRecord] = {
+        normalize_case_no(h.case_no): h for h in history
+    }
+
+    rows: List[Dict[str, Any]] = []
+    seen_cases: set[str] = set()
+
+    for p in all_props:
+        norm_c = normalize_case_no(p.case_no)
+        seen_cases.add(norm_c)
+        matched_h = history_by_case.get(norm_c)
+        auction_dt = matched_h.sold_date if matched_h else p.auction_date
+        win_price = (
+            p.winning_bid_price
+            if p.winning_bid_price
+            else (matched_h.winning_bid_price if matched_h else None)
+        )
+        cons_bid = (
+            p.recommendation.conservative_bid
+            if p.recommendation
+            else (matched_h.suggested_conservative_bid if matched_h else p.min_bid_price)
+        )
+        is_past = bool(win_price is not None or p.status == "낙찰" or auction_dt < today_str)
+        rows.append(
+            {
+                "case_no": p.case_no,
+                "auction_date": auction_dt,
+                "location": p.address,
+                "property_type": p.property_type,
+                "exclusive_area_m2": p.exclusive_area_m2,
+                "pyeong": round(p.exclusive_area_m2 / 3.3058, 1),
+                "min_bid_price": p.min_bid_price,
+                "conservative_bid": cons_bid,
+                "winning_bid_price": win_price,
+                "is_past": is_past,
+            }
+        )
+
+    for h in history:
+        norm_c = normalize_case_no(h.case_no)
+        if norm_c in seen_cases:
+            continue
+        seen_cases.add(norm_c)
+        rows.append(
+            {
+                "case_no": h.case_no,
+                "auction_date": h.sold_date,
+                "location": h.region_name,
+                "property_type": h.property_type,
+                "exclusive_area_m2": h.exclusive_area_m2,
+                "pyeong": round(h.exclusive_area_m2 / 3.3058, 1),
+                "min_bid_price": h.min_bid_price,
+                "conservative_bid": h.suggested_conservative_bid,
+                "winning_bid_price": h.winning_bid_price,
+                "is_past": True,
+            }
+        )
+
+    filter_label_map = {
+        "all": "전체 매물 (진행중 + 지난낙찰)",
+        "apt_off": "아파트 · 오피스텔만",
+        "아파트": "아파트만",
+        "오피스텔": "오피스텔만",
+        "active": "진행중 경매만",
+        "past": "지난 경매(낙찰)만",
+    }
+    filtered: List[Dict[str, Any]] = []
+    for r in rows:
+        pt = r["property_type"]
+        if sub_filter == "apt_off" and not ("아파트" in pt or "오피스텔" in pt):
+            continue
+        if sub_filter == "아파트" and "아파트" not in pt:
+            continue
+        if sub_filter == "오피스텔" and "오피스텔" not in pt:
+            continue
+        if sub_filter == "active" and r["is_past"]:
+            continue
+        if sub_filter == "past" and not r["is_past"]:
+            continue
+        filtered.append(r)
+
+    filter_title = filter_label_map.get(sub_filter, "전체 매물")
+    lines = [
+        f"📑 <b>[경매 물건 간편 요약표 — {filter_title} ({len(filtered)}건)]</b>",
+        "구성: <b>사건번호 | 경매일 | 위치 | 타입 | 평수 | 최저금액 | 추천낙찰가(보수적) | 낙찰금액(지난경우)</b>",
+        "💡 <i>아래 사건번호 버튼을 누르면 해당 물건의 정밀 분석·상세 정보를 바로 확인합니다.</i>",
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
+
+    case_buttons: List[List[Dict[str, str]]] = []
+    current_btn_row: List[Dict[str, str]] = []
+
+    for idx, r in enumerate(filtered[:20], 1):
+        win_str = (
+            f"🏆 <b>낙찰 {format_eok_man(r['winning_bid_price'])}</b>"
+            if r["winning_bid_price"]
+            else ("기일경과(집계중)" if r["is_past"] else "진행중(미낙찰)")
+        )
+        lines.append(
+            f"\n<b>{idx}. [{r['case_no']}]</b> · 📅 {r['auction_date']} · 🏷 <b>{r['property_type']}</b> · 📐 <b>{r['pyeong']}평</b>({r['exclusive_area_m2']}㎡)\n"
+            f"📍 {html.escape(r['location'])}\n"
+            f"💰 최저 <b>{format_eok_man(r['min_bid_price'])}</b> | 🛡 보수적추천 <b>{format_eok_man(r['conservative_bid'])}</b> | {win_str}"
+        )
+        current_btn_row.append(
+            {
+                "text": f"🔎 {r['case_no']} ({r['property_type']} {r['pyeong']}평)",
+                "callback_data": f"prop:{r['case_no']}",
+            }
+        )
+        if len(current_btn_row) == 2:
+            case_buttons.append(current_btn_row)
+            current_btn_row = []
+
+    if current_btn_row:
+        case_buttons.append(current_btn_row)
+
+    filter_nav_row1 = [
+        {"text": f"{'✅ ' if sub_filter == 'all' else ''}전체", "callback_data": "sumtab:all"},
+        {"text": f"{'✅ ' if sub_filter == 'apt_off' else ''}🏢 아파트·오피스텔", "callback_data": "sumtab:apt_off"},
+    ]
+    filter_nav_row2 = [
+        {"text": f"{'✅ ' if sub_filter == 'active' else ''}⏳ 진행중만", "callback_data": "sumtab:active"},
+        {"text": f"{'✅ ' if sub_filter == 'past' else ''}🏁 지난경매(낙찰)", "callback_data": "sumtab:past"},
+        {"text": "🏠 메인 메뉴", "callback_data": "menu:home"},
+    ]
+
+    kb = {
+        "inline_keyboard": [
+            filter_nav_row1,
+            filter_nav_row2,
+            *case_buttons[:10],
+        ]
+    }
+    return "\n".join(lines), kb
 
 
 def build_property_list_view(mode: str = "attractive") -> tuple[str, Dict[str, Any]]:
@@ -125,7 +316,7 @@ def build_property_list_view(mode: str = "attractive") -> tuple[str, Dict[str, A
         badge_str = f" [{'/'.join(badges)}]" if badges else ""
 
         lines.append(
-            f"\n<b>{idx}. [{p.case_no}] {p.property_type} ({p.attractiveness_score}점)</b>{badge_str}\n"
+            f"\n<b>{idx}. [{p.case_no} (물건번호 {p.item_no})] {p.property_type} ({p.attractiveness_score}점)</b>{badge_str}\n"
             f"📍 {p.address}\n"
             f"💰 최저 {format_eok_man(p.min_bid_price)} → 🎯 <b>추천입찰 {opt_str} (확률 {win_prob})</b>"
         )
@@ -206,10 +397,10 @@ def build_property_detail_view(
 
         text = "\n".join(
             [
-                f"🏛 <b>[{prop.case_no}] {prop.property_type} 권리관계 · 매력도 · 적정경매가 분석</b>",
+                f"🏛 <b>[{prop.case_no} (물건번호 {prop.item_no})] {prop.property_type} 권리관계 · 매력도 · 적정경매가 분석</b>",
                 f"📊 <b>매력도 진단</b>: <b>{prop.attractiveness_score}점 / 100점</b> — <b>{grade_str}</b> ({status_badge})",
                 f"📍 <b>소재지</b>: {prop.address} (전용 {prop.exclusive_area_m2}㎡ / 대지권 {prop.land_share_m2}㎡)",
-                f"⚖️ <b>관할/기일</b>: {prop.court_name} | 매각기일 {prop.auction_date} ({prop.failed_count}회 유찰)",
+                f"⚖️ <b>관할/기일</b>: {prop.court_name} (법원코드 {prop.court_code}) | 매각기일 {prop.auction_date} ({prop.failed_count}회 유찰)",
                 f"💰 <b>감정가</b>: {format_eok_man(prop.appraisal_price)} | <b>최저매각가</b>: {format_eok_man(prop.min_bid_price)}",
                 "",
                 "🛡 <b>[1. 권리관계 및 점유·관리비 분석 (매물이 어떤지)]</b>",
@@ -271,16 +462,21 @@ def build_property_detail_view(
         )
     elif tab == "aitext":
         raw_ai_text = build_ai_discussion_text(prop, include_prompt=True)
-        escaped_ai_text = html.escape(raw_ai_text)
-        # Telegram message limit is 4096 chars
-        if len(escaped_ai_text) > 3600:
-            escaped_ai_text = escaped_ai_text[:3600] + "\n...(이하 생략)"
+        chunks = split_text_into_chunks(raw_ai_text, max_chunk_size=3400)
+        escaped_first = html.escape(chunks[0] if chunks else "")
+        total_parts = len(chunks)
+        part_tag = f" (1/{total_parts})" if total_parts > 1 else ""
+        guide_note = (
+            f"\n\n<i>📎 전체 전문은 채팅방에 함께 발송된 <b>.md 첨부파일</b> 및 <b>분할 메시지(총 {total_parts}개)</b>에서 확인하실 수 있습니다!</i>"
+            if total_parts > 1
+            else ""
+        )
         text = "\n".join(
             [
-                f"🤖 <b>[{prop.case_no}] 생성형 AI(제미나이·GPT) 토론용 상세 텍스트</b>",
-                "💡 <i>아래 코드 블록을 터치(클릭)하면 전체 내용이 복사됩니다. 제미나이나 ChatGPT에 그대로 붙여넣어 토론을 시작하세요!</i>",
+                f"🤖 <b>[{prop.case_no}] 생성형 AI(제미나이·GPT) 토론용 상세 텍스트{part_tag}</b>",
+                "💡 <i>아래 코드 블록을 터치(클릭)하면 복사됩니다. 제미나이나 ChatGPT에 그대로 붙여넣어 토론을 시작하세요!</i>",
                 "",
-                f"<pre>{escaped_ai_text}</pre>",
+                f"<pre>{escaped_first}</pre>{guide_note}",
             ]
         )
     else:  # rights tab
@@ -501,12 +697,77 @@ def build_history_view() -> tuple[str, Dict[str, Any]]:
 
     inline_rows.append(
         [
-            {"text": "✨ 진행중 매력 매물 목록", "callback_data": "menu:attractive"},
+            {"text": "🕒 내 검색사건 & 낙찰현황 추적", "callback_data": "menu:search_history"},
             {"text": "🏠 메인 메뉴로", "callback_data": "menu:home"},
         ]
     )
     kb = {"inline_keyboard": inline_rows}
     return "\n".join(lines), kb
+
+
+def build_search_history_view(sync_first: bool = False) -> tuple[str, Dict[str, Any]]:
+    """내가 검색했던 사건번호 히스토리 및 이후 낙찰/유찰 진행 상황 추적 뷰"""
+    ensure_seeded()
+    if sync_first:
+        records = sync_searched_cases_auction_status(enable_network=True)
+    else:
+        records = load_case_search_history()
+
+    sold_cnt = sum(1 for r in records if r.winning_bid_price or r.current_status == "낙찰")
+    active_cnt = len(records) - sold_cnt
+
+    header_prefix = "✅ <b>[검색사건 낙찰·진행현황 최신 동기화 완료!]</b>\n" if sync_first else ""
+    lines = [
+        f"{header_prefix}🕒 <b>[내가 검색한 경매번호 히스토리 & 이후 낙찰 현황 ({len(records)}건)]</b>",
+        f"• 진행/추적 중: <b>{active_cnt}건</b> | 🏆 낙찰(매각) 완료: <b>{sold_cnt}건</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
+    inline_rows: List[List[Dict[str, str]]] = []
+    for idx, r in enumerate(records[:10], 1):
+        case_label = format_case_with_item(r.case_no, r.item_no)
+        if r.winning_bid_price:
+            win_badge = f"🏆 <b>낙찰완료: {format_eok_man(r.winning_bid_price)}</b> (감정 {r.winning_bid_ratio_appraisal}%)"
+            if r.would_win_with_optimal:
+                sim_note = "🎯 당시 추천 적정가로 1등 낙찰 가능✔"
+            elif r.would_beat_2nd_with_optimal:
+                sim_note = "🥈 당시 추천 적정가로 2등(차순위) 제침✔"
+            else:
+                sim_note = f"📏 실제 낙찰가가 추천 적정가보다 +{format_eok_man(abs(r.gap_optimal_vs_winning or 0))} 높음"
+            status_line = f"  {win_badge}\n  └ {sim_note}"
+        else:
+            status_line = (
+                f"  ⏳ <b>{r.current_status}</b> | 매각기일: <b>{r.current_auction_date}</b>\n"
+                f"  └ 현재 최저가: <b>{format_eok_man(r.current_min_bid_price)}</b> ({r.current_failed_count}회 유찰)"
+            )
+
+        lines.append(
+            f"\n<b>{idx}. [{case_label}]</b> ({r.court_name})\n"
+            f"  📍 {r.address} ({r.property_type} · {r.exclusive_area_m2}㎡)\n"
+            f"  감정 {format_eok_man(r.appraisal_price)} | 🎯 당시 추천 적정가: <b>{format_eok_man(r.suggested_optimal_bid)}</b>\n"
+            f"{status_line}"
+        )
+        if idx <= 6:
+            inline_rows.append(
+                [
+                    {
+                        "text": f"🔎 {idx}번 [{case_label}] 상세보기",
+                        "callback_data": f"prop:{r.case_no}",
+                    }
+                ]
+            )
+
+    inline_rows.append(
+        [
+            {"text": "🔄 검색사건 낙찰·진행상황 즉시 업데이트", "callback_data": "action:sync_search_history"},
+        ]
+    )
+    inline_rows.append(
+        [
+            {"text": "📊 과거 낙찰 백테스팅 DB", "callback_data": "menu:history"},
+            {"text": "🏠 메인 메뉴로", "callback_data": "menu:home"},
+        ]
+    )
+    return "\n".join(lines), {"inline_keyboard": inline_rows}
 
 
 async def send_telegram_case_analysis(case_no: str) -> Dict[str, Any]:
@@ -545,6 +806,50 @@ async def send_telegram_case_analysis(case_no: str) -> Dict[str, Any]:
         "ok": True,
         "case_no": norm_case,
         "bot_username": used_bot_username,
+        "message_id": data["result"]["message_id"],
+    }
+
+
+async def send_telegram_summary_table(sub_filter: str = "all") -> Dict[str, Any]:
+    """
+    간편 요약표(사건번호 / 경매일 / 위치 / 타입 / 평수 / 최저금액 / 추천낙찰가(보수적) / 낙찰금액(지난경우))를
+    텔레그램으로 즉시 발송합니다. (사건번호 클릭 시 상세·정밀분석 인라인 버튼 포함)
+    """
+    chat_id, active_token = get_bot2_credentials()
+    if not chat_id or not active_token:
+        return {
+            "ok": False,
+            "error": "~/.env 파일에 TELEGRAM_USER_ID 또는 TELEGRAM_BOT_2 토큰이 없습니다.",
+        }
+
+    text, kb = build_summary_table_view(sub_filter=sub_filter)
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        me_resp = await client.get(f"https://api.telegram.org/bot{active_token}/getMe")
+        used_bot_username = (
+            me_resp.json().get("result", {}).get("username", "TELEGRAM_BOT_2")
+            if me_resp.status_code == 200
+            else "TELEGRAM_BOT_2"
+        )
+        r = await client.post(
+            f"https://api.telegram.org/bot{active_token}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": text,
+                "parse_mode": "HTML",
+                "reply_markup": kb,
+            },
+        )
+        data = r.json()
+        if not data.get("ok"):
+            return {"ok": False, "error": data.get("description", "텔레그램 요약표 발송 실패")}
+
+    masked_chat_id = f"{chat_id[:3]}****" if len(chat_id) > 3 else "****"
+    return {
+        "ok": True,
+        "sub_filter": sub_filter,
+        "bot_username": used_bot_username,
+        "chat_id": masked_chat_id,
         "message_id": data["result"]["message_id"],
     }
 
@@ -599,6 +904,7 @@ async def send_telegram_report(
 
     list_text, list_kb = build_property_list_view("attractive")
     hist_text, hist_kb = build_history_view()
+    sum_text, sum_kb = build_summary_table_view("all")
 
     async with httpx.AsyncClient(timeout=15.0) as client:
         me_resp = await client.get(f"https://api.telegram.org/bot{active_token}/getMe")
@@ -621,7 +927,21 @@ async def send_telegram_report(
         if d1.get("ok"):
             sent_message_ids.append(d1["result"]["message_id"])
 
-        # 2) 인라인 버튼(InlineKeyboardMarkup) 진행중 매력 매물 선택 메시지
+        # 2) 간편 요약표 한눈에 보기 (사건번호/경매일/위치/타입/평수/최저금액/추천낙찰가(보수적)/낙찰금액) 메시지
+        r_sum = await client.post(
+            f"https://api.telegram.org/bot{active_token}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": sum_text,
+                "parse_mode": "HTML",
+                "reply_markup": sum_kb,
+            },
+        )
+        d_sum = r_sum.json()
+        if d_sum.get("ok"):
+            sent_message_ids.append(d_sum["result"]["message_id"])
+
+        # 3) 인라인 버튼(InlineKeyboardMarkup) 진행중 매력 매물 선택 메시지
         r2 = await client.post(
             f"https://api.telegram.org/bot{active_token}/sendMessage",
             json={
@@ -635,7 +955,7 @@ async def send_telegram_report(
         if d2.get("ok"):
             sent_message_ids.append(d2["result"]["message_id"])
 
-        # 3) 과거 낙찰 데이터 기준 제시된 낙찰가 · 낙찰 시 이득 · 2등과의 격차 시뮬레이션 리포트 메시지
+        # 4) 과거 낙찰 데이터 기준 제시된 낙찰가 · 낙찰 시 이득 · 2등과의 격차 시뮬레이션 리포트 메시지
         r3 = await client.post(
             f"https://api.telegram.org/bot{active_token}/sendMessage",
             json={
@@ -660,6 +980,83 @@ async def send_telegram_report(
     }
 
 
+async def send_ai_discussion_bundle(
+    client: httpx.AsyncClient,
+    token: str,
+    chat_id: Any,
+    case_no: str,
+) -> bool:
+    """
+    사건번호에 해당하는 매물의 AI 심층 토론용 상세 마크다운 텍스트를
+    1) 분할 메시지 (Part 1, Part 2...)로 나누어 <pre> 태그로 전송 (터치 원클릭 복사 가능)
+    2) 온전한 무삭제 원본 전체 .md 파일로 첨부 전송 (sendDocument)
+    하여 글자 수 제한으로 인한 잘림 없이 완벽한 토론을 지원합니다.
+    """
+    norm_case = normalize_case_no(case_no)
+    prop = get_or_analyze_property_by_case_no(norm_case)
+    if not prop:
+        await client.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": f"❌ <b>[{norm_case}] 매물 정보를 찾을 수 없습니다.</b>",
+                "parse_mode": "HTML",
+            },
+        )
+        return False
+
+    raw_ai_text = build_ai_discussion_text(prop, include_prompt=True)
+    chunks = split_text_into_chunks(raw_ai_text, max_chunk_size=3400)
+    total_parts = len(chunks)
+
+    # 1. 분할 메시지 순차 전송
+    for idx, chunk in enumerate(chunks, 1):
+        escaped = html.escape(chunk)
+        part_title = (
+            f"🤖 <b>[{prop.case_no}] AI 토론용 상세 텍스트 ({idx}/{total_parts})</b>"
+            if total_parts > 1
+            else f"🤖 <b>[{prop.case_no}] AI 토론용 상세 텍스트</b>"
+        )
+        msg_body = (
+            f"{part_title}\n"
+            f"💡 <i>아래 코드 블록을 터치하면 전체 내용이 복사됩니다:</i>\n\n"
+            f"<pre>{escaped}</pre>"
+        )
+        await client.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": msg_body,
+                "parse_mode": "HTML",
+            },
+        )
+        if idx < total_parts:
+            await asyncio.sleep(0.3)
+
+    # 2. 전체 무삭제 원본 .md 파일 첨부 전송 (sendDocument)
+    safe_case = re.sub(r"[^\w\-가-힣]", "_", prop.case_no).strip("_")
+    filename = f"{safe_case}_AI토론상세.md"
+    file_bytes = raw_ai_text.encode("utf-8")
+
+    caption = (
+        f"📎 <b>[{prop.case_no}] AI 심층 토론용 무삭제 전문 (.md 파일)</b>\n"
+        f"💡 잘림 없는 전체 마크다운 파일입니다. ChatGPT, 제미나이(Gemini), 클로드(Claude)에 이 파일을 그대로 첨부하여 분석을 시작하세요!"
+    )
+
+    await client.post(
+        f"https://api.telegram.org/bot{token}/sendDocument",
+        data={
+            "chat_id": chat_id,
+            "caption": caption,
+            "parse_mode": "HTML",
+        },
+        files={
+            "document": (filename, file_bytes, "text/markdown; charset=utf-8"),
+        },
+    )
+    return True
+
+
 class TelegramBotPoller:
     """텔레그램 앱 버튼 클릭(callback_query) 및 하단 메뉴 버튼/채팅 입력을 실시간 처리하는 백그라운드 워커"""
 
@@ -681,6 +1078,7 @@ class TelegramBotPoller:
                 json={
                     "commands": [
                         {"command": "start", "description": "🏠 메인 메뉴 및 앱 버튼 열기"},
+                        {"command": "summary", "description": "📑 간편 요약표 한눈에 보기 (평수·보수적추천가·낙찰가)"},
                         {"command": "case", "description": "🔎 사건번호로 권리관계·매력도·적정경매가 분석 (예: /case 2025타경 2768)"},
                         {"command": "attractive", "description": "✨ 추려낸 매력 매물 목록 보기"},
                         {"command": "redev", "description": "🔥 아실 재개발 구역 매물 보기"},
@@ -722,6 +1120,36 @@ class TelegramBotPoller:
             chat_id = msg.get("chat", {}).get("id")
             message_id = msg.get("message_id")
 
+            # AI 토론용 텍스트 요청 버튼 클릭 시: 분할 메시지 및 무삭제 .md 파일 자동 동시 발송
+            if data.startswith("aitext:"):
+                case_no = normalize_case_no(data.split(":", 1)[1])
+                self.last_viewed_case_no = case_no
+
+                await client.post(
+                    f"https://api.telegram.org/bot{token}/answerCallbackQuery",
+                    json={
+                        "callback_query_id": cq_id,
+                        "text": "🤖 AI 토론 텍스트 분할본과 전체(.md) 파일을 전송합니다!",
+                    },
+                )
+
+                text, reply_markup = self.route_callback(data)
+                if chat_id and message_id:
+                    await client.post(
+                        f"https://api.telegram.org/bot{token}/editMessageText",
+                        json={
+                            "chat_id": chat_id,
+                            "message_id": message_id,
+                            "text": text,
+                            "parse_mode": "HTML",
+                            "reply_markup": reply_markup,
+                        },
+                    )
+
+                if chat_id:
+                    await send_ai_discussion_bundle(client, token, chat_id, case_no)
+                return
+
             await client.post(
                 f"https://api.telegram.org/bot{token}/answerCallbackQuery",
                 json={"callback_query_id": cq_id, "text": "처리 중..."},
@@ -749,6 +1177,18 @@ class TelegramBotPoller:
             if not chat_id or not user_text:
                 return
 
+            # AI 토론 명령어 (/ai 2025타경..., 2025타경... 텍스트 등) 입력 시
+            ai_cmd_match = re.match(
+                r"^(?:/ai|/prompt|ai|프롬프트|텍스트)\s*(.+)$",
+                user_text,
+                flags=re.IGNORECASE,
+            )
+            if ai_cmd_match:
+                norm_case = normalize_case_no(ai_cmd_match.group(1).strip())
+                self.last_viewed_case_no = norm_case
+                await send_ai_discussion_bundle(client, token, chat_id, norm_case)
+                return
+
             text, reply_markup = self.route_message_text(user_text)
             await client.post(
                 f"https://api.telegram.org/bot{token}/sendMessage",
@@ -768,11 +1208,21 @@ class TelegramBotPoller:
             )
         if data == "menu:lookup_help":
             return build_lookup_help_view()
+        if data.startswith("sumtab:"):
+            sub_filter = data.split(":", 1)[1] or "all"
+            return build_summary_table_view(sub_filter=sub_filter)
         if data.startswith("menu:"):
             mode = data.split(":", 1)[1]
             if mode == "history":
                 return build_history_view()
+            if mode == "search_history":
+                return build_search_history_view(sync_first=False)
+            if mode == "summary":
+                return build_summary_table_view(sub_filter="all")
             return build_property_list_view(mode)
+
+        if data == "action:sync_search_history":
+            return build_search_history_view(sync_first=True)
 
         if data == "action:scrape":
             props, history = run_scraping_and_analysis_pipeline()
@@ -817,6 +1267,8 @@ class TelegramBotPoller:
             )
         if cleaned in ("/lookup", "🔎 사건번호 조회 안내"):
             return build_lookup_help_view()
+        if cleaned in ("/summary", "/요약", "📑 간편 요약표", "간편 요약표", "요약표"):
+            return build_summary_table_view("all")
         if cleaned in ("/attractive", "✨ 매력 매물 목록"):
             return build_property_list_view("attractive")
         if cleaned in ("/redev", "🔥 재개발 매물"):
@@ -825,6 +1277,10 @@ class TelegramBotPoller:
             return build_property_list_view("zerogap")
         if cleaned in ("/history", "📊 낙찰가율 추적 DB"):
             return build_history_view()
+        if cleaned in ("/search_history", "/검색내역", "/추적", "🕒 내 검색사건 추적"):
+            return build_search_history_view(sync_first=False)
+        if cleaned in ("/sync", "/낙찰업데이트", "🔄 검색사건 낙찰업데이트"):
+            return build_search_history_view(sync_first=True)
         if cleaned in ("/scrape", "🔄 즉시 재스크래핑"):
             props, history = run_scraping_and_analysis_pipeline()
             save_pipeline_results(props, history)

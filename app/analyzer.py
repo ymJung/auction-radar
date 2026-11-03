@@ -1,7 +1,235 @@
 import math
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from app.config import settings
 from app.models import AuctionProperty, BidRecommendation, WinningBidRecord
+
+SPECULATIVE_OVERHEATED_DISTRICTS: Tuple[str, ...] = (
+    "강남구",
+    "서초구",
+    "송파구",
+    "용산구",
+)
+
+
+class AuctionParsingSanityError(ValueError):
+    """경매 데이터 파싱 이상치 검증(Sanity Check) 실패 시 발생하는 예외"""
+
+
+def is_speculative_overheated_zone(address: str) -> bool:
+    """서울 강남3구(강남·서초·송파) 및 용산구 투기과열지구(규제지역) 여부 판별"""
+    addr = address or ""
+    return any(gu in addr for gu in SPECULATIVE_OVERHEATED_DISTRICTS)
+
+
+def validate_property_sanity(
+    address: str | AuctionProperty,
+    property_type: str = "",
+    exclusive_area_m2: float = 0.0,
+    appraisal_price: int = 0,
+    min_bid_price: int = 0,
+    base_right_info: str = "",
+    raise_on_error: bool = False,
+    raise_on_failure: bool = False,
+) -> Tuple[bool, List[str]]:
+    """
+    Rule-based Validation (이상치 검증 가드레일):
+    1) 서울 강남3구(강남·서초·송파)·용산구 소재 전용 59㎡ 이상 아파트(지분경매 제외)의 감정가가
+       5억 원 미만으로 파싱될 경우, 입찰보증금(10~20%) 또는 유찰 차감액이 감정가로 잘못 덮어써진
+       치명적 파싱 오류로 판정하여 경고를 띄우고 파이프라인 중단/재검증 플래그를 반환합니다.
+    2) 최저매각가격이 감정평가액보다 큰 역전 현상을 감지합니다.
+    """
+    if isinstance(address, AuctionProperty):
+        prop_obj = address
+        addr = (prop_obj.address or "").strip()
+        ptype = (prop_obj.property_type or "").strip()
+        exclusive_area_m2 = prop_obj.exclusive_area_m2
+        appraisal_price = prop_obj.appraisal_price
+        min_bid_price = prop_obj.min_bid_price
+        base_right_info = prop_obj.base_right_info or ""
+    else:
+        addr = (address or "").strip()
+        ptype = (property_type or "").strip()
+
+    should_raise = raise_on_error or raise_on_failure
+    warnings: List[str] = []
+    is_share_auction = ("지분" in addr) or ("지분" in (base_right_info or ""))
+
+    if (
+        is_speculative_overheated_zone(addr)
+        and "아파트" in ptype
+        and exclusive_area_m2 >= 59.0
+        and not is_share_auction
+        and appraisal_price < 500_000_000
+    ):
+        msg = (
+            f"🚨 [파싱 오류 경고 · 이상치 검증(Sanity Check) 실패] 서울 강남3구(강남·서초·송파)·용산구 소재 "
+            f"전용 {exclusive_area_m2}㎡ 아파트(비지분)의 감정가가 {appraisal_price:,}원(5억 원 미만)으로 비정상 파싱되었습니다. "
+            f"입찰보증금(20%) 또는 유찰 차감액이 감정가로 오매핑되었을 가능성이 높으므로 재검증이 필요합니다."
+        )
+        warnings.append(msg)
+        if should_raise:
+            raise AuctionParsingSanityError(msg)
+
+    if appraisal_price > 0 and min_bid_price > appraisal_price:
+        msg = (
+            f"🚨 [파싱 오류 경고] 최저매각가격({min_bid_price:,}원)이 감정평가액({appraisal_price:,}원)을 초과하여 재검증이 필요합니다."
+        )
+        warnings.append(msg)
+        if should_raise:
+            raise AuctionParsingSanityError(msg)
+
+    return (len(warnings) == 0), warnings
+
+
+def calculate_acquisition_tax_and_eviction(
+    bid_or_price: int,
+    property_type: str,
+    exclusive_area_m2: float,
+    occupant_type: str = "소유자",
+) -> Tuple[int, int, float, str]:
+    """
+    낙찰가(또는 기준금액), 물건종류, 전용면적에 따른 실전 취득세(지방교육세·농특세 포함) 및 명도비를 산출합니다.
+    - 오피스텔(준주택): 4.6% (취득세 4% + 지방교육세 0.4% + 농어촌특별세 0.2%)
+    - 주택(1~3주택 기본):
+      * 6억 이하: 1.1% (85㎡ 초과 시 1.3%)
+      * 6억 초과 ~ 9억 이하: 세율 = (취득가액(억원) × 2/3 - 3)% + 지방교육세(본세의 10%) [+ 85㎡ 초과 시 농특세 0.2%]
+      * 9억 초과: 3.3% (취득세 3.0% + 지방교육세 0.3%, 85㎡ 초과 시 농특세 0.2% 추가 -> 3.5%)
+    Returns:
+      (total_ancillary_cost, acquisition_tax_amount, effective_tax_rate_pct, tax_breakdown_note)
+    """
+    eviction_fee = 2_500_000 if occupant_type == "소유자" else 4_000_000
+    is_officetel = "오피스텔" in (property_type or "")
+    over_85 = exclusive_area_m2 > 85.0
+
+    if is_officetel:
+        rate_pct = 4.6
+        tax_note = "오피스텔 4.6%"
+    elif bid_or_price <= 600_000_000:
+        rate_pct = 1.3 if over_85 else 1.1
+        tax_note = f"6억이하 주택 {rate_pct:.1f}%"
+    elif bid_or_price <= 900_000_000:
+        eok = bid_or_price / 100_000_000.0
+        base_tax_pct = max(1.0, min(3.0, (eok * 2.0 / 3.0) - 3.0))
+        edu_tax_pct = base_tax_pct * 0.10
+        rural_tax_pct = 0.2 if over_85 else 0.0
+        rate_pct = round(base_tax_pct + edu_tax_pct + rural_tax_pct, 2)
+        tax_note = f"6~9억 구간 누진 {rate_pct:.2f}%"
+    else:
+        rate_pct = 3.5 if over_85 else 3.3
+        tax_note = f"9억초과 주택 {rate_pct:.1f}% (취득세3%+교육세0.3%)"
+
+    # 등기/법무 부대비용 약 0.15% 가산 후 만원 단위 반올림
+    acq_tax = int(round(bid_or_price * ((rate_pct + 0.15) / 100.0), -4))
+    total_cost = eviction_fee + acq_tax
+    return total_cost, acq_tax, rate_pct, tax_note
+
+
+def get_effective_jeonse_leverage_cap(prop: AuctionProperty) -> Tuple[int, int, int, str]:
+    """
+    전세보증보험 한도(공시가 × 126%)와 실제 네이버부동산 시장 전세 호가를 비교하여
+    실제 시장에서 세입자를 맞출 수 있는 '실효 전세 레버리지 상한선'을 반환합니다.
+    (보증보험 한도가 23.5억이라도 시장 전세 시세가 18.8억이면 실제 조달 가능한 전세금은 18.8억임)
+
+    Returns:
+      (effective_jeonse_cap, insurance_126_limit, market_jeonse_avg, cap_reason_note)
+    """
+    ins_limit = int(round(prop.official_price.official_price * settings.JEONSE_INSURANCE_RATIO, -4))
+    market_jeonse = prop.naver_land.asking_jeonse_avg
+    if market_jeonse > 0 and market_jeonse < ins_limit:
+        return (
+            market_jeonse,
+            ins_limit,
+            market_jeonse,
+            f"시장 전세시세({_fmt_man(market_jeonse)}) 캡 적용 (보증보험 126% 한도 {_fmt_man(ins_limit)}보다 시장 전세가가 낮음)",
+        )
+    return (
+        ins_limit,
+        ins_limit,
+        market_jeonse,
+        f"공시가×126% 보증보험 한도({_fmt_man(ins_limit)}) 적용",
+    )
+
+
+def detect_abnormal_discount_and_resale_risk(prop: AuctionProperty) -> Dict[str, Any]:
+    """
+    감정가 대비 최저매각가격 비율(저감률)의 이상 징후(대금미납 재매각, 선순위 임차인 배당배제, 유치권 신고 등)를 감지하고,
+    재매각 사건일 경우 '특별매각조건'에 따른 입찰보증금 상향(최저가의 20%~30%) 필요 현금을 산출합니다.
+    (예: 수원지법 성남지원 회당 저감률 20~30% 기준 2회 유찰 시 정상 최저가는 49~64%이나, 25.6%까지 급락한 경우)
+    """
+    min_bid_ratio_pct = round((prop.min_bid_price / max(prop.appraisal_price, 1)) * 100.0, 1)
+    dep_10 = int(round(prop.min_bid_price * 0.10, -4))
+    dep_20 = int(round(prop.min_bid_price * 0.20, -4))
+    dep_30 = int(round(prop.min_bid_price * 0.30, -4))
+
+    # 감정가 대비 최저가가 45% 이하이거나, 표기된 유찰횟수(1~2회) 대비 비정상적으로 급락한 경우
+    is_abnormal = bool(
+        min_bid_ratio_pct <= 45.0
+        or (prop.failed_count <= 2 and min_bid_ratio_pct < 48.0)
+    )
+    warning_msg = ""
+    if is_abnormal:
+        warning_msg = (
+            f"⚠️ [유찰 저감률 이상 징후 · 재매각/특수조건 확인 필수] 감정가({_fmt_man(prop.appraisal_price)}) 대비 최저가가 "
+            f"{_fmt_man(prop.min_bid_price)}({min_bid_ratio_pct}%)로 통상 1~2회 유찰(49~64%) 수준보다 비정상적으로 낮습니다. "
+            f"과거 낙찰 후 대금 미납(재매각) 또는 선순위 대항력 임차인·유치권 신고 이력이 있었을 확률이 높으며, "
+            f"재매각 사건인 경우 특별매각조건으로 입찰보증금이 최저가의 10%({_fmt_man(dep_10)})가 아닌 "
+            f"20%~30%({_fmt_man(dep_20)} ~ {_fmt_man(dep_30)})로 상향되므로 당일 입찰 무효 방지를 위해 매각물건명세서를 반드시 확인하십시오."
+        )
+
+    return {
+        "is_abnormal_low_min_bid": is_abnormal,
+        "min_bid_ratio_pct": min_bid_ratio_pct,
+        "deposit_10pct": dep_10,
+        "deposit_20pct": dep_20,
+        "deposit_30pct": dep_30,
+        "bid_deposit_10pct": dep_10,
+        "bid_deposit_20pct": dep_20,
+        "bid_deposit_30pct": dep_30,
+        "warning_message": warning_msg,
+        "resale_deposit_warning": warning_msg,
+    }
+
+
+def build_hidden_risk_checklist(prop: AuctionProperty) -> List[str]:
+    """
+    표면적인 등기부상 인수 권리 외에 입찰 전 법원 매각물건명세서 및 현장에서 반드시 확인해야 할 3대 숨은 리스크 체크리스트를 생성합니다.
+    """
+    pyeong = round(prop.exclusive_area_m2 / 3.3058, 1)
+    abn = detect_abnormal_discount_and_resale_risk(prop)
+    checklist: List[str] = []
+
+    if abn["is_abnormal_low_min_bid"]:
+        checklist.append(
+            f"매각물건명세서 '특별매각조건(재매각)' 확인: 최저가가 감정가의 {abn['min_bid_ratio_pct']}%까지 떨어진 사유가 과거 대금 미납(재매각) 때문인지 확인 필수. "
+            f"재매각이면 입찰보증금이 최저가의 10%({_fmt_man(abn['deposit_10pct'])})가 아닌 20%~30%({_fmt_man(abn['deposit_20pct'])}~{_fmt_man(abn['deposit_30pct'])})로 상향됩니다."
+        )
+    else:
+        checklist.append(
+            f"매각물건명세서 '특별매각조건' 확인: 재매각 이력 유무 및 입찰보증금 비율(일반 10% = {_fmt_man(abn['deposit_10pct'])}, 재매각 시 20~30%) 사전 확인 필수."
+        )
+
+    if prop.bdsplanet.built_year >= 2018:
+        checklist.append(
+            f"대지권 미등기 및 토지별도등기 확인: {prop.bdsplanet.built_year}년 준공 신축급 단지는 대지권 등기가 완료되었더라도 시행사 신탁 해지 지연 등으로 인한 "
+            f"'토지별도등기'가 남아있는 경우가 있으므로 매각물건명세서 비고란 확인 필수."
+        )
+    else:
+        checklist.append(
+            "대지권 등기 및 토지별도등기 확인: 등기부등본 및 매각물건명세서 비고란의 대지권 미등기/토지별도등기 인수 조건 유무 확인."
+        )
+
+    if prop.exclusive_area_m2 >= 100.0:
+        checklist.append(
+            f"미납관리비 눈덩이 효과 주의 (대형 {pyeong}평형): 현재 파악된 미납관리비({_fmt_man(prop.unpaid_mgmt_fee)})는 현황조사 시점 또는 기본관리비 기준일 수 있습니다. "
+            f"전용 {prop.exclusive_area_m2}㎡ 대형 평형의 동절기 난방비·커뮤니티 비용 포함 시 잔금 시점(낙찰 후 2~3개월 뒤)에는 300만~500만원 이상으로 불어날 수 있으므로, "
+            f"관리사무소에 전화해 '현재 시점 공용부분 원금 기준 총 미납액(연체료 제외)'과 '소유자 입주자카드/차량등록 정지 여부'를 직접 확인하십시오."
+        )
+    else:
+        checklist.append(
+            f"미납관리비 잔금 시점 누적액 확인: 현황조사 시점 미납액({_fmt_man(prop.unpaid_mgmt_fee)}) 외에 잔금 납부일(2~3개월 뒤)까지 추가 누적될 공용부분 원금 미납액(연체료는 인수 제외) 및 단전·단수/차량등록 정지 여부를 관리사무소에 직접 탐문 필수."
+        )
+
+    return checklist
 
 
 def evaluate_and_recommend(
@@ -35,6 +263,22 @@ def evaluate_and_recommend(
             f"미납 관리비 과다 ({prop.unpaid_mgmt_fee // 10000:,}만원 > 허용기준 {settings.MAX_ACCEPTABLE_UNPAID_MGMT_FEE // 10000:,}만원)"
         )
 
+    # 조건 5: 이상치 검증(Sanity Check) 가드레일 (서울 강남3구·용산구 전용 59㎡ 이상 아파트 감정가 5억 미만 파싱 오류 차단)
+    sanity_ok, sanity_warns = validate_property_sanity(
+        address=prop.address,
+        property_type=prop.property_type,
+        exclusive_area_m2=prop.exclusive_area_m2,
+        appraisal_price=prop.appraisal_price,
+        min_bid_price=prop.min_bid_price,
+        base_right_info=prop.base_right_info,
+        raise_on_error=False,
+    )
+    prop.sanity_check_passed = sanity_ok
+    prop.sanity_warnings = sanity_warns
+    if not sanity_ok:
+        for sw in sanity_warns:
+            rejection_reasons.append(sw)
+
     # 6대 사이트 교차 시세 산출 (Estimated Market Value)
     # ① 디스코 인근 실제 매각가 (30%) + ② 국토부 동네 실거래 평균 (40%) + ⑥ 네이버부동산 최저호가×0.96 (30%)
     disco_val = prop.disco.nearby_sold_price_avg
@@ -49,11 +293,6 @@ def evaluate_and_recommend(
     assumed_unpaid_mgmt = int(
         round(prop.unpaid_mgmt_fee * settings.COMMON_MGMT_FEE_ASSUMPTION_RATIO, -4)
     )
-
-    # 소유자 명도 협의금(이사비) + 취득세/법무비(약 1.3%) 추정
-    eviction_fee = 2_500_000 if prop.occupant_type == "소유자" else 4_000_000
-    acquisition_tax_est = int(round(prop.min_bid_price * 0.013, -4))
-    total_ancillary_cost = eviction_fee + acquisition_tax_est
 
     # 과거 유사 낙찰 사례 필터링 (동일 물건종류 & 무하자 중심)
     similar_cases = [
@@ -71,21 +310,62 @@ def evaluate_and_recommend(
     else:
         avg_market_ratio = 84.5  # 기본 시세 대비 낙찰가율(%)
 
-    # ③ 아실 재개발 구역도 & ④ 부동산플래닛 건물 연식 보정
+    # ③ 아실 재개발 구역도 & ④ 부동산플래닛 건물 연식 & 투기과열지구 핵심 대단지 / 고가주택 DSR 경쟁률 보정
     age_years = prop.bdsplanet.building_age_years
+    # [팩트체크 방어]: 준공 20년 미만 아파트 또는 15년 미만 신축급 건물이 인접 구역 경계선/키워드 중첩으로
+    # 재개발 구역(is_redev_zone=True)으로 오매핑된 경우 즉시 해제하고 비서울 지역의 서울시 전용 명칭도 교정
+    is_seoul_addr = ("서울특별시" in prop.address) or prop.address.strip().startswith("서울")
+    if prop.asil.is_redev_zone and (
+        ("아파트" in prop.property_type and 0 < age_years < 20)
+        or (0 < age_years < 15)
+    ):
+        prop.asil.is_redev_zone = False
+        prop.asil.redev_zone_name = f"정비구역 비해당 ({prop.bdsplanet.built_year}년 준공 {age_years}년차 단지)"
+        prop.asil.redev_stage = "비해당 (인접 구역 경계 중첩 배제)"
+        prop.asil.asil_case_summary = (
+            f"아실 지도 경계선 인접 여부와 무관하게 {prop.bdsplanet.built_year}년 준공({age_years}년차) 신축/준신축 단지로 "
+            "재개발·소규모정비구역 대상이 아님 (정비구역 가산점 +2.5%p 배제)"
+        )
+    elif not is_seoul_addr and any(k in (prop.asil.redev_zone_name or "") for k in ("신속통합기획", "모아타운")):
+        prop.asil.redev_zone_name = (
+            prop.asil.redev_zone_name.replace("신속통합기획/모아타운", "정비구역")
+            .replace("신속통합기획", "정비구역")
+            .replace("모아타운", "소규모주택정비")
+        )
+
     redev_adjustment = 0.0
     age_adjustment = 0.0
+    prime_zone_adjustment = 0.0
+    high_value_dsr_adjustment = 0.0
 
     if prop.asil.is_redev_zone:
         # 재개발 구역 포함 시 응찰 경쟁률 상승 반영 (+2.5%p)
         redev_adjustment = 2.5
     else:
-        if age_years <= 7:
-            age_adjustment = 1.5  # 신축/준신축 선호
+        if age_years <= 10:
+            age_adjustment = 1.5  # 신축/준신축 선호 (10년차 이내)
         elif age_years >= 20:
             age_adjustment = -2.0  # 비재개발 노후 건물 감가
 
-    target_market_ratio = avg_market_ratio + redev_adjustment + age_adjustment
+    if is_speculative_overheated_zone(prop.address) and prop.property_type == "아파트":
+        # 강남3구·용산구 핵심 아파트는 실수요·현금 매수세 유입으로 시세 대비 낙찰가율이 평균보다 +3.0%p 높게 형성됨
+        prime_zone_adjustment = 3.0
+    elif (
+        not is_speculative_overheated_zone(prop.address)
+        and prop.property_type == "아파트"
+        and estimated_market_value >= 1_500_000_000
+    ):
+        # 비규제 고가(15억 이상)·대형 주택은 경락잔금대출 스트레스 DSR 한도 제약 및 3.3~3.5% 고율 취득세 원가 부담으로
+        # 응찰자 수가 제한적(3~6명 내외)이므로 총매입원가를 낮춰 안전마진을 확보하도록 목표 낙찰가율 하향 보정
+        high_value_dsr_adjustment = -1.8 if prop.exclusive_area_m2 >= 100.0 else -1.2
+
+    target_market_ratio = (
+        avg_market_ratio
+        + redev_adjustment
+        + age_adjustment
+        + prime_zone_adjustment
+        + high_value_dsr_adjustment
+    )
 
     # 적정 입찰가 계산 (시세 × 목표 낙찰가율 - 인수 예상 미납관리비)
     raw_optimal_bid = int(estimated_market_value * (target_market_ratio / 100.0)) - assumed_unpaid_mgmt
@@ -97,10 +377,23 @@ def evaluate_and_recommend(
     conservative_bid = int(round(max(prop.min_bid_price * 1.005, optimal_bid * 0.955), -5))
     aggressive_bid = int(round(optimal_bid * 1.045, -5))
 
-    # ⑤ 공시가격알리미 전세보증보험 한도 (공시가 × 126%, 10월 기준) 업데이트
-    jeonse_limit = int(round(prop.official_price.official_price * settings.JEONSE_INSURANCE_RATIO, -4))
+    # 소유자 명도 협의금(이사비) + 낙찰가 구간별 실전 취득세(1.1% ~ 3.3%/3.5%, 오피스텔 4.6%) 산출
+    total_ancillary_cost, acquisition_tax_est, eff_tax_rate, tax_note = (
+        calculate_acquisition_tax_and_eviction(
+            bid_or_price=optimal_bid,
+            property_type=prop.property_type,
+            exclusive_area_m2=prop.exclusive_area_m2,
+            occupant_type=prop.occupant_type,
+        )
+    )
+
+    # ⑤ 공시가격알리미 전세보증보험 한도 (공시가 × 126%) 및 ⑥ 네이버 시장 전세가 비교 (실효 전세 상한선)
+    effective_jeonse_cap, jeonse_limit, market_jeonse_avg, jeonse_cap_note = (
+        get_effective_jeonse_leverage_cap(prop)
+    )
     prop.official_price.jeonse_insurance_limit = jeonse_limit
-    prop.official_price.can_zero_gap_invest = optimal_bid <= jeonse_limit
+    # 실제 무피 투자 가능 여부는 '보증보험 126% 한도'와 '시장 전세 시세' 둘 다 적정 입찰가 이상이어야 성립 (시장성 착시 방지)
+    prop.official_price.can_zero_gap_invest = optimal_bid <= effective_jeonse_cap
 
     # 예상 순수익(안전마진) = 추정 시세 - 적정 입찰가 - 인수 미납관리비 - 명도/취득세 비용
     expected_net_profit = (
@@ -109,28 +402,59 @@ def evaluate_and_recommend(
 
     if expected_net_profit < 15_000_000 and not prop.asil.is_redev_zone:
         rejection_reasons.append(
-            f"실익 부족 (미납관리비·명도비 차감 후 안전마진 {expected_net_profit // 10000:,}만원)"
+            f"실익 부족 (미납관리비·명도비·취득세 차감 후 안전마진 {expected_net_profit // 10000:,}만원)"
         )
 
     prop.is_attractive = len(rejection_reasons) == 0
     prop.rejection_reasons = rejection_reasons
 
+    # 대형 평형(전용 100㎡ 이상) 미납관리비 눈덩이 효과 안내 보강
+    if prop.exclusive_area_m2 >= 100.0 and "눈덩이" not in (prop.unpaid_mgmt_note or ""):
+        prop.unpaid_mgmt_note = (
+            f"{prop.unpaid_mgmt_note} "
+            f"[⚠️ 대형 평형 관리비 눈덩이 주의: 현황조사 시점 미납액 외 동절기 난방비·커뮤니티 비용·연체료 누적 시 "
+            f"잔금 시점(낙찰 후 2~3개월 뒤) 300만~500만원 이상으로 불어날 수 있으므로 입찰 전 관리사무소에 '공용부분 원금 기준 총 미납액' 및 '입주자카드/차량등록 정지 여부' 필수 확인]"
+        ).strip()
+
     # 입찰가 산정 근거 요약 생성
+    total_adj = (
+        redev_adjustment + age_adjustment + prime_zone_adjustment + high_value_dsr_adjustment
+    )
+    zone_tag = " · 규제지역(강남3구/용산) 핵심단지 경합(+3.0%p)" if prime_zone_adjustment > 0 else ""
+    dsr_tag = (
+        f" · 고가·대형주택 경락대출 DSR 한도 및 취득세(3.3~3.5%) 원가 부담 반영({high_value_dsr_adjustment:+.1f}%p)"
+        if high_value_dsr_adjustment < 0
+        else ""
+    )
+    total_acquisition_cost = optimal_bid + assumed_unpaid_mgmt + total_ancillary_cost
     rationale = [
         f"① 디스코 인근 실매각가({disco_val // 10000:,}만) · ② 국토부 동네 실거래 평균({molit_val // 10000:,}만) · ⑥ 네이버 최저호가({prop.naver_land.asking_sale_min // 10000:,}만) 교차 분석 → 기준 시세 {estimated_market_value // 10000:,}만원 산출",
         f"과거 유사 조건({prop.property_type}·소유자점유·무하자) {len(similar_cases)}건 평균 시세대비 낙찰가율 {avg_market_ratio:.1f}% 적용",
-        f"④ 부동산플래닛 건물 연식 {age_years}년차({prop.bdsplanet.age_condition_grade}) 및 ③ 아실 재개발 구역({prop.asil.redev_zone_name}) 보정 ({redev_adjustment + age_adjustment:+.1f}%p)",
-        f"미납 관리비 총 {prop.unpaid_mgmt_fee // 10000:,}만원 중 공용부분 인수 예상액 {assumed_unpaid_mgmt // 10000:,}만원 + 소유자 명도/취득비용 {total_ancillary_cost // 10000:,}만원 선제 차감 반영",
+        f"④ 부동산플래닛 건물 연식 {age_years}년차({prop.bdsplanet.age_condition_grade}) · ③ 아실 정비구역({prop.asil.redev_zone_name}){zone_tag}{dsr_tag} 보정 ({total_adj:+.1f}%p → 시세 대비 목표 낙찰가율 { round((optimal_bid / max(estimated_market_value, 1)) * 100, 1) }%)",
+        f"미납 관리비 공용분 인수 추산액 {assumed_unpaid_mgmt // 10000:,}만원 + 취득세·법무·명도비 {total_ancillary_cost // 10000:,}만원({tax_note} 기준 취득세·법무 약 {acquisition_tax_est // 10000:,}만 + 명도비) 선제 차감 → 총매입원가 약 {total_acquisition_cost // 10000:,}만원 (순안전마진 +{expected_net_profit // 10000:,}만원)",
     ]
+
+    abnormal_info = detect_abnormal_discount_and_resale_risk(prop)
+    if abnormal_info["is_abnormal_low_min_bid"]:
+        rationale.append(abnormal_info["resale_deposit_warning"])
+    if not prop.sanity_check_passed:
+        for sw in prop.sanity_warnings:
+            rationale.insert(0, sw)
+
     if prop.official_price.can_zero_gap_invest:
         rationale.append(
-            f"⑤ 공시가격알리미 기준 전세보증보험 한도(공시가×126% = {jeonse_limit // 10000:,}만원) 이내 입찰가로 낙찰 후 보증보험 전세 세팅 시 무피/초소액 레버리지 가능!"
+            f"⑤ 공시가×126% 보증보험 한도({jeonse_limit // 10000:,}만원) 및 시장 전세호가({market_jeonse_avg // 10000:,}만원) 기준 실효 전세상한({effective_jeonse_cap // 10000:,}만원) 이내 입찰가로 전세 레버리지 무피/초소액 세팅 가능!"
         )
     else:
-        gap = (optimal_bid - jeonse_limit) // 10000
-        rationale.append(
-            f"⑤ 공시가격알리미 전세보증보험 한도(공시가×126% = {jeonse_limit // 10000:,}만원) 대비 실투입 갭 약 {gap:,}만원 예상"
-        )
+        gap = max(0, optimal_bid + assumed_unpaid_mgmt + total_ancillary_cost - effective_jeonse_cap) // 10000
+        if market_jeonse_avg > 0 and market_jeonse_avg < jeonse_limit:
+            rationale.append(
+                f"⑤ 공시가×126% 보증보험 상한은 {jeonse_limit // 10000:,}만원이나 실제 시장 전세시세({market_jeonse_avg // 10000:,}만원)가 더 낮으므로, 실효 전세 레버리지 상한({effective_jeonse_cap // 10000:,}만원) 적용 시 부대비용 포함 실투입 갭 약 {gap:,}만원 필요"
+            )
+        else:
+            rationale.append(
+                f"⑤ 전세보증보험 한도(공시가×126% = {jeonse_limit // 10000:,}만원) 대비 부대비용 포함 실투입 갭 약 {gap:,}만원 예상"
+            )
 
     optimal_ratio_appraisal = round((optimal_bid / prop.appraisal_price) * 100, 1)
     optimal_ratio_market = round((optimal_bid / estimated_market_value) * 100, 1)
@@ -199,16 +523,22 @@ def simulate_bid_for_property(
     win_prob = 100.0 / (1.0 + math.exp(-k * (diff_ratio - x0)))
     win_prob = round(max(3.0, min(98.5, win_prob)), 1)
 
+    sim_ancillary_cost, _, _, _ = calculate_acquisition_tax_and_eviction(
+        bid_or_price=bid_amount,
+        property_type=prop.property_type,
+        exclusive_area_m2=prop.exclusive_area_m2,
+        occupant_type=prop.occupant_type,
+    )
     net_profit = (
         rec.estimated_market_value
         - bid_amount
         - rec.assumed_unpaid_mgmt_fee
-        - rec.estimated_eviction_and_tax
+        - sim_ancillary_cost
     )
-    jeonse_limit = prop.official_price.jeonse_insurance_limit
+    effective_jeonse_cap, jeonse_limit, market_jeonse_avg, _ = get_effective_jeonse_leverage_cap(prop)
     self_capital_needed = max(
         0,
-        bid_amount + rec.assumed_unpaid_mgmt_fee + rec.estimated_eviction_and_tax - jeonse_limit,
+        bid_amount + rec.assumed_unpaid_mgmt_fee + sim_ancillary_cost - effective_jeonse_cap,
     )
 
     if win_prob >= 80 and net_profit > 20_000_000:
@@ -588,11 +918,25 @@ def evaluate_funding_strategies(
     add_costs = (
         (rec.assumed_unpaid_mgmt_fee + rec.estimated_eviction_and_tax + prop.assumed_rights_amount)
         if rec
-        else (int(prop.unpaid_mgmt_fee * 0.75) + int(target_bid * 0.015) + 4_000_000 + prop.assumed_rights_amount)
+        else (
+            int(prop.unpaid_mgmt_fee * 0.75)
+            + calculate_acquisition_tax_and_eviction(
+                target_bid, prop.property_type, prop.exclusive_area_m2, prop.occupant_type
+            )[0]
+            + prop.assumed_rights_amount
+        )
     )
     total_required_funds = target_bid + add_costs
     bid_deposit_10pct = int(round(prop.min_bid_price * 0.10, -4))
+    abnormal_discount_info = detect_abnormal_discount_and_resale_risk(prop)
+    is_abnormal_low_min_bid = bool(abnormal_discount_info["is_abnormal_low_min_bid"])
+    bid_deposit_20pct = int(abnormal_discount_info["bid_deposit_20pct"])
+    bid_deposit_30pct = int(abnormal_discount_info["bid_deposit_30pct"])
     is_officetel = "오피스텔" in prop.property_type
+    is_regulated_zone = is_speculative_overheated_zone(prop.address)
+    effective_jeonse_cap, ins_126_limit, market_jeonse_avg, jeonse_cap_note = (
+        get_effective_jeonse_leverage_cap(prop)
+    )
 
     evaluated_items: List[Dict[str, Any]] = []
 
@@ -605,7 +949,11 @@ def evaluate_funding_strategies(
         checkpoint = ""
 
         if key == "newborn_special":
-            if is_officetel:
+            if not prop.sanity_check_passed:
+                eligible = False
+                eligibility_status = "🚫 불가 (감정가 파싱 이상치 감지 — 재검증 필요)"
+                max_financing = 0
+            elif is_officetel:
                 eligible = False
                 eligibility_status = "🚫 불가 (오피스텔은 준주택으로 디딤돌/신생아특례 제외)"
                 max_financing = 0
@@ -613,9 +961,10 @@ def evaluate_funding_strategies(
                 eligible = False
                 eligibility_status = f"⚠️ 불가 (전용 {prop.exclusive_area_m2}㎡ > 국민평형 85㎡ 기준 초과)"
                 max_financing = 0
-            elif target_bid > 900_000_000 and prop.appraisal_price > 900_000_000:
+            elif target_bid > 900_000_000 or prop.appraisal_price > 900_000_000 or market_val > 900_000_000:
                 eligible = False
-                eligibility_status = f"⚠️ 불가 (낙찰예상가 {_fmt_man(target_bid)} > 주택가액 9억 한도 초과)"
+                ref_high = max(target_bid, prop.appraisal_price)
+                eligibility_status = f"⚠️ 불가 (주택가액/낙찰예상가 {_fmt_man(ref_high)} > 주택가액 9억 한도 초과)"
                 max_financing = 0
             else:
                 eligible = True
@@ -638,43 +987,79 @@ def evaluate_funding_strategies(
             else:
                 eligible = True
                 max_financing = min(600_000_000, int(round(target_bid * 0.80, -4)))
-                eligibility_status = "✅ 적용 가능 (세대원 전원 무주택 생애최초 LTV 최대 80% · 6억 한도)"
-                sub_note = f"LTV 80% 적용 시 최대 {_fmt_man(max_financing)} + 생애최초 취득세 감면(최대 200~300만원) 혜택"
+                reg_tag = " [투기과열지구라도 생애최초 LTV 80%·최대 6억 캡 적용]" if is_regulated_zone else ""
+                eligibility_status = f"⚠️ 조건부 가능 (세대원 전원 과거 주택소유 이력 전무 시 LTV 80% · 6억 한도){reg_tag}"
+                sub_note = f"생애최초 요건 충족 시 최대 {_fmt_man(max_financing)} (6억 캡) + 취득세 감면(최대 200~300만원). 단, 과거 주택 매수·처분 이력 존재 시 생애최초 제외(일반 LTV 적용)"
             checkpoint = (
-                "차주 소득 및 스트레스 DSR 한도 내에서 LTV 80% 전액 실행이 가능한지 확인하고, "
-                "경락잔금대출 취급 금융사에서 생애최초 LTV 80%(MCI/MCG 보증 포함) 바로 적용 가능 여부 및 실거주 전입 의무 점검"
+                "세대원 전원이 과거에 분양권·입주권을 포함해 주택을 소유한 이력이 단 한 번도 없어야 성립하며, "
+                "차주 소득 및 스트레스 DSR 한도 내에서 6억 한도 실행이 가능한지 사전 확인 필수"
             )
 
         elif key == "auction_balance_loan":
-            loan_1st = min(int(round(target_bid * 0.70, -4)), int(round(prop.appraisal_price * 0.70, -4)))
-            loan_max = min(int(round(target_bid * 0.80, -4)), int(round(prop.appraisal_price * 0.75, -4)))
-            max_financing = loan_max
-            if prop.has_rights_defect:
-                eligible = False
-                eligibility_status = "⚠️ 주의 (선순위 인수 권리/하자로 1금융권 경락잔금대출 제한 우려)"
+            if is_regulated_zone and not is_officetel:
+                # 강남3구(강남·서초·송파) 및 용산구 투기과열지구: 무주택자 LTV 50% 상한 적용
+                loan_reg_50 = min(
+                    int(round(target_bid * 0.50, -4)),
+                    int(round(prop.appraisal_price * 0.50, -4)),
+                )
+                max_financing = loan_reg_50
+                if prop.has_rights_defect:
+                    eligible = False
+                    eligibility_status = "⚠️ 주의 (투기과열지구 LTV 50% 제한 + 선순위 권리하자로 대출 제한 우려)"
+                else:
+                    eligible = True
+                    eligibility_status = "⚠️ 투기과열지구 규제 적용 (무주택 LTV 최대 50% 캡 + 스트레스 DSR 적용)"
+                sub_note = (
+                    f"규제지역(강남3구·용산) 무주택 LTV 50% 상한 약 {_fmt_man(loan_reg_50)} "
+                    f"(비규제 70~80% 불가 · 1금융 DSR 40% / 2금융 DSR 50% 심사 필수)"
+                )
             else:
-                eligible = True
-                eligibility_status = "✅ 실행 용이 (권리하자 없음 · 낙찰잔금 납부 및 소유권이전 동시 근저당)"
-            sub_note = f"1금융권(70% 기준) 약 {_fmt_man(loan_1st)} ~ 2금융/우대(최대 80% 기준) 약 {_fmt_man(loan_max)}"
+                loan_1st = min(int(round(target_bid * 0.70, -4)), int(round(prop.appraisal_price * 0.70, -4)))
+                loan_max = min(int(round(target_bid * 0.80, -4)), int(round(prop.appraisal_price * 0.75, -4)))
+                max_financing = loan_max
+                if prop.has_rights_defect:
+                    eligible = False
+                    eligibility_status = "⚠️ 주의 (선순위 인수 권리/하자로 1금융권 경락잔금대출 제한 우려)"
+                else:
+                    eligible = True
+                    eligibility_status = "✅ 실행 용이 (비규제지역 · 권리하자 없음 · 소유권이전 동시 근저당)"
+                sub_note = f"1금융권(70% 기준) 약 {_fmt_man(loan_1st)} ~ 2금융/우대(최대 80% 기준) 약 {_fmt_man(loan_max)}"
+            resale_dep_note = (
+                f" [⚠️ 재매각 특별매각조건 시 보증금 20~30%({_fmt_man(bid_deposit_20pct)}~{_fmt_man(bid_deposit_30pct)}) 현금 필수 확인!]"
+                if is_abnormal_low_min_bid
+                else ""
+            )
             checkpoint = (
-                f"입찰 당일 최저가의 10%({_fmt_man(bid_deposit_10pct)}) 현금 필수. 추후 정책대출 대환이나 전세 세팅·단기 매도를 계획한다면 "
-                "'중도상환수수료율(또는 3~6개월 후 면제 조건)'과 'DSR 적용 방식'을 기준으로 1금융권 vs 2금융권 비교 선택"
+                f"입찰 당일 최저가의 10%({_fmt_man(bid_deposit_10pct)}) 현금 필수{resale_dep_note}. 스트레스 DSR 한도(연소득 대비 원리금 상환액)에 따라 "
+                "LTV 상한보다 실제 대출 가능액이 줄어들 수 있으므로 입찰 전 대출상담사 가심사 필수 (단기 전세 대환 목적이면 중도상환수수료 면제/저율 상품 선택)"
             )
 
         elif key == "jeonse_126_leverage":
-            ins_limit = prop.official_price.jeonse_insurance_limit
-            naver_jeonse = prop.naver_land.asking_jeonse_avg
-            max_financing = ins_limit
-            if prop.official_price.can_zero_gap_invest:
+            # 보증보험 126% 한도와 실제 시장 전세 시세 중 낮은 금액이 실전 전세 레버리지 상한선
+            max_financing = effective_jeonse_cap
+            if target_bid <= effective_jeonse_cap:
                 eligible = True
-                eligibility_status = f"💎 무피·초소액 가능 (추천낙찰가 {_fmt_man(target_bid)} ≤ 보증보험 126% 한도 {_fmt_man(ins_limit)})"
+                eligibility_status = (
+                    f"💎 무피·초소액 가능 (추천낙찰가 {_fmt_man(target_bid)} ≤ 실효 전세상한 {_fmt_man(effective_jeonse_cap)})"
+                )
             else:
                 eligible = True
-                eligibility_status = f"🟡 일부 현금 투입 (보증보험 126% 한도 {_fmt_man(ins_limit)} < 추천낙찰가 {_fmt_man(target_bid)})"
-            sub_note = f"공시가×126% 보증보험 한도 {_fmt_man(ins_limit)} / 네이버 전세 평균호가 {_fmt_man(naver_jeonse)}"
+                if market_jeonse_avg > 0 and market_jeonse_avg < ins_126_limit:
+                    eligibility_status = (
+                        f"🟡 시장 전세가 캡 적용 (126%한도 {_fmt_man(ins_126_limit)}이나 시장전세 {_fmt_man(market_jeonse_avg)} 상한)"
+                    )
+                else:
+                    eligibility_status = (
+                        f"🟡 일부 현금 투입 (실효 전세상한 {_fmt_man(effective_jeonse_cap)} < 추천낙찰가 {_fmt_man(target_bid)})"
+                    )
+            sub_note = (
+                f"실효 전세조달 상한 {_fmt_man(effective_jeonse_cap)} "
+                f"(네이버 시장전세 평균 {_fmt_man(market_jeonse_avg)} / 공시가×126% 보증한도 {_fmt_man(ins_126_limit)})"
+            )
             checkpoint = (
-                "경매 잔금 납부 시점에는 세입자 전세보증금을 즉시 수령하기 어려우므로, ① 단기 경락잔금대출(또는 자기자본 브릿지)로 잔금 완납 및 "
-                "소유자 명도 완료 후 ② 전세보증보험(126%) 가입 조건에 맞는 세입자를 맞춰 기존 대출을 상환하는 2단계 유동성 구조 설계 필요"
+                "공시가×126%는 HUG 보증보험 상한일 뿐 실제 세입자는 '현재 시장 전세시세' 기준으로만 구해집니다. "
+                "또한 잔금 납부일(명도 전)에는 전세금을 바로 받을 수 없으므로 ① 단기 경락잔금대출+자기자본 브릿지로 잔금 완납 및 명도 후 "
+                "② 세입자 전세잔금으로 대출을 상환하는 2단계 유동성 구조(브릿지 기간 순현금 확보)가 필수입니다."
             )
 
         elif key == "policy_mortgage":
@@ -699,10 +1084,20 @@ def evaluate_funding_strategies(
 
         elif key == "short_term_flipping":
             eligible = True
-            max_financing = min(int(round(target_bid * 0.80, -4)), int(round(prop.appraisal_price * 0.75, -4)))
+            if is_regulated_zone and not is_officetel:
+                max_financing = min(
+                    int(round(target_bid * 0.50, -4)),
+                    int(round(prop.appraisal_price * 0.50, -4)),
+                )
+                sub_note = (
+                    f"규제지역(투기과열지구) 가계 LTV 50% 한도 약 {_fmt_man(max_financing)} "
+                    "(규제지역 아파트 사업자대출 편법 실행 시 사후점검·회수 리스크 극히 높음 주의)"
+                )
+            else:
+                max_financing = min(int(round(target_bid * 0.80, -4)), int(round(prop.appraisal_price * 0.75, -4)))
+                sub_note = f"단기 경락·사업자 레버리지 최대 {_fmt_man(max_financing)} 활용 → 명도 후 시세 급매도"
             expected_profit = rec.expected_net_profit if rec else max(0, market_val - total_required_funds)
             eligibility_status = f"✅ 검토 가능 (추정시세 {_fmt_man(market_val)} 대비 예상 안전마진 +{_fmt_man(expected_profit)})"
-            sub_note = f"단기 경락·사업자 레버리지 최대 {_fmt_man(max_financing)} 활용 → 명도 후 시세 급매도"
             checkpoint = (
                 "개인 명의 단기 매도 시 양도소득세 중과(1년 미만 70%, 2년 미만 60%)가 적용되므로 '주택매매사업자' 비교 검토 필요. "
                 "단, 매매사업자 등록 시 무주택/생애최초/신생아특례 정책대출 자격에 영향을 줄 수 있으므로 실거주·정책대출 전략과 양자택일 점검"
@@ -750,6 +1145,10 @@ def evaluate_funding_strategies(
         "add_costs": add_costs,
         "total_required_funds": total_required_funds,
         "bid_deposit_10pct": bid_deposit_10pct,
+        "bid_deposit_20pct": bid_deposit_20pct,
+        "bid_deposit_30pct": bid_deposit_30pct,
+        "is_abnormal_low_min_bid": is_abnormal_low_min_bid,
+        "resale_deposit_warning": abnormal_discount_info["resale_deposit_warning"],
         "available_cash": available_cash,
         "selected_strategy_ids": selected_keys,
         "strategies": evaluated_items,
@@ -793,10 +1192,11 @@ def build_ai_discussion_text(
             ]
         )
 
+    case_item_label = f"{prop.case_no} (물건번호 {prop.item_no})"
     lines.extend(
         [
-            f"## 1. 경매 사건 기본 개요 [{prop.case_no}]",
-            f"- **사건번호**: {prop.case_no} ({prop.court_name})",
+            f"## 1. 경매 사건 기본 개요 [{case_item_label}]",
+            f"- **사건번호 / 물건번호**: [{case_item_label}] ({prop.court_name} · 법원코드 {prop.court_code})",
             f"- **물건종류 / 진행상태**: {prop.property_type} (재검증: {prop.naver_land.verification_source or '네이버부동산·건축물대장 확인 완료'}) / {prop.status}",
             f"- **소재지 주소**: {prop.address}",
             f"- **면적 정보**: 전용면적 {prop.exclusive_area_m2}㎡ (약 {pyeong}평) / 대지권 {prop.land_share_m2}㎡",
@@ -843,6 +1243,17 @@ def build_ai_discussion_text(
             ]
         )
 
+    hidden_risks = build_hidden_risk_checklist(prop)
+    if hidden_risks:
+        lines.extend(
+            [
+                "",
+                "### (4) ⚠️ 입찰 전 매각물건명세서·현장 필수 숨은 리스크 체크 (특별매각조건·토지별도등기·관리비 눈덩이 효과)",
+            ]
+        )
+        for hr in hidden_risks:
+            lines.append(f"- {hr}")
+
     lines.extend(
         [
             "",
@@ -851,7 +1262,7 @@ def build_ai_discussion_text(
             f"- **인근 유사 매물 실매각가 평균**: {_fmt_man(prop.disco.nearby_sold_price_avg)} (평당 {_fmt_man(prop.disco.price_per_pyeong)})",
             f"- **최근 매각 사례**: {prop.disco.recent_sold_case} (기준 매물 반경 {prop.disco.distance_m}m)",
             "",
-            f"### ② 국토부 실거래가 ({prop.molit.dong_name}, 법정동코드 {prop.molit.lawd_cd})",
+            f"### ② 국토부 실거래가 ({prop.molit.dong_name}, 법정동코드 {prop.molit.lawd_cd}{f' / {prop.molit.bjdong_cd}' if prop.molit.bjdong_cd else ''})",
             f"- **수집 거래 건수**: 최근 {prop.molit.total_tx_count}건 ({prop.molit.recent_trend})",
             f"- **유사 면적 실거래 평균가**: {_fmt_man(prop.molit.similar_area_avg_price)}",
             f"- **실거래 가격 범위**: 최저 {_fmt_man(prop.molit.min_deal_price)} ~ 최고 {_fmt_man(prop.molit.max_deal_price)}",
@@ -878,10 +1289,11 @@ def build_ai_discussion_text(
             f"- **연식 상태 등급**: {prop.bdsplanet.age_condition_grade}",
             f"- **규모 및 구조**: 총 {prop.bdsplanet.total_floors}층 / {prop.bdsplanet.structure_type}",
             "",
-            "### ⑤ 공시가격알리미 (전세보증보험 126% 한도 및 레버리지 분석)",
+            "### ⑤ 공시가격알리미 & 시장 전세가 교차 (전세보증보험 126% 한도 vs 실제 전세 레버리지 상한)",
             f"- **{prop.official_price.reference_year}년 공시가격**: {_fmt_man(prop.official_price.official_price)}",
             f"- **전세보증보험 가입 한도 (공시가 × 126%)**: {_fmt_man(prop.official_price.jeonse_insurance_limit)}",
-            f"- **무피/초소액 갭투자 가능 여부**: {'💎 가능 (적정 추천 입찰가가 보증보험 한도 이하)' if prop.official_price.can_zero_gap_invest else '자기자본 일부 투입 필요 (추천 입찰가가 보증보험 한도 초과)'}",
+            f"- **실효 전세 레버리지 상한선 (min[보증보험126%, 시장전세호가])**: **{_fmt_man(get_effective_jeonse_leverage_cap(prop)[0])}** ({get_effective_jeonse_leverage_cap(prop)[3]})",
+            f"- **무피/초소액 갭투자 가능 여부**: {'💎 가능 (적정 추천 입찰가가 실효 전세상한 이하)' if prop.official_price.can_zero_gap_invest else '자기자본 일부 투입 필요 (추천 입찰가가 실효 전세상한 초과)'}",
             "",
             "### ⑥ 네이버부동산 (현재 시장 매매/전세 호가 및 물건종류 재검증)",
             f"- **대상 단지/구역명**: {prop.naver_land.complex_or_area_name} (현재 활성 매물 {prop.naver_land.active_listing_count}건)",
@@ -892,12 +1304,13 @@ def build_ai_discussion_text(
     )
 
     if rec:
+        eff_jeonse_cap = get_effective_jeonse_leverage_cap(prop)[0]
         self_cap = max(
             0,
             rec.optimal_bid
             + rec.assumed_unpaid_mgmt_fee
             + rec.estimated_eviction_and_tax
-            - prop.official_price.jeonse_insurance_limit,
+            - eff_jeonse_cap,
         )
         lines.extend(
             [
@@ -910,7 +1323,7 @@ def build_ai_discussion_text(
                 f"  2. **⭐ 적정 추천 입찰가 (최적 균형, 예상 낙찰확률 {rec.optimal_win_prob}%)**: {_fmt_man(rec.optimal_bid)} ({rec.optimal_bid:,}원) — 감정가 대비 {rec.optimal_ratio_to_appraisal}% / 추정시세 대비 {rec.optimal_ratio_to_market}%",
                 f"  3. **공격형 입찰가 (낙찰우선형, 예상 낙찰확률 {rec.aggressive_win_prob}%)**: {_fmt_man(rec.aggressive_bid)} ({rec.aggressive_bid:,}원)",
                 f"- **적정가 낙찰 시 예상 순안전마진(순수익)**: +{_fmt_man(rec.expected_net_profit)} (공용 미납관리비 {_fmt_man(rec.assumed_unpaid_mgmt_fee)} 및 명도·취득세 {_fmt_man(rec.estimated_eviction_and_tax)} 차감 후)",
-                f"- **전세보증보험(126%) 세팅 시 예상 실투입 자기자본**: {_fmt_man(self_cap)}",
+                f"- **전세 세팅(실효 전세상한 {_fmt_man(eff_jeonse_cap)}) 시 최종 묶이는 예상 자기자본(갭)**: {_fmt_man(self_cap)} *(단, 잔금일~명도완료 전까지는 경락잔금대출 외 순현금 브릿지 필요)*",
                 "- **입찰가 산정 세부 근거**:",
             ]
         )
@@ -923,9 +1336,15 @@ def build_ai_discussion_text(
                 "",
                 "## 6. 💰 자금 유동성 확인 및 가용 대출·레버리지 전략 분석",
                 f"- **검토 대상 전략 ({len(selected_strats)}개 선택)**: {', '.join(s['name'] for s in selected_strats)}",
-                f"- **① 입찰 당일 필수 현금 (입찰보증금 = 최저매각가의 10%)**: **{_fmt_man(liquidity['bid_deposit_10pct'])}** ({liquidity['bid_deposit_10pct']:,}원)",
-                f"- **② 적정가 낙찰 시 총 필요 자금 (낙찰가 {_fmt_man(liquidity['target_bid'])} + 관리비·명도·취득세 {_fmt_man(liquidity['add_costs'])})**: **{_fmt_man(liquidity['total_required_funds'])}** ({liquidity['total_required_funds']:,}원)",
+                f"- **① 입찰 당일 필수 현금 (일반 입찰보증금 = 최저매각가의 10%)**: **{_fmt_man(liquidity['bid_deposit_10pct'])}** ({liquidity['bid_deposit_10pct']:,}원)",
             ]
+        )
+        if liquidity.get("is_abnormal_low_min_bid"):
+            lines.append(
+                f"  - 🚨 **재매각 특별매각조건 해당 시 입찰보증금 상향 주의 (최저가의 20%~30%)**: **{_fmt_man(liquidity['bid_deposit_20pct'])} ~ {_fmt_man(liquidity['bid_deposit_30pct'])}** 현금 수표 준비 필수 (매각물건명세서 특별매각조건 확인)"
+            )
+        lines.append(
+            f"- **② 적정가 낙찰 시 총 필요 자금 (낙찰가 {_fmt_man(liquidity['target_bid'])} + 관리비·명도·취득세 {_fmt_man(liquidity['add_costs'])})**: **{_fmt_man(liquidity['total_required_funds'])}** ({liquidity['total_required_funds']:,}원)"
         )
         if available_cash is not None and available_cash > 0:
             lines.append(
@@ -1032,13 +1451,13 @@ def build_bulk_ai_discussion_text(
         first_str = "✅가능" if first_ok else "⚠️제한"
         zero_str = "💎가능" if p.official_price.can_zero_gap_invest else "일부투입"
         lines.append(
-            f"| {idx} | {p.case_no} | {p.property_type}({p.exclusive_area_m2}㎡) | {p.address} | **{opt_bid}** | {mkt_val} | **{net_prof}** | {bid_dep} | {newborn_str} | {first_str} | {zero_str} |"
+            f"| {idx} | [{p.case_no} (물건번호 {p.item_no})] | {p.property_type}({p.exclusive_area_m2}㎡) | {p.address} | **{opt_bid}** | {mkt_val} | **{net_prof}** | {bid_dep} | {newborn_str} | {first_str} | {zero_str} |"
         )
 
     lines.append("\n---\n")
 
     for idx, p in enumerate(props, 1):
-        lines.append(f"# [매물 {idx}] {p.case_no} — {p.address}")
+        lines.append(f"# [매물 {idx}] [{p.case_no} (물건번호 {p.item_no})] — {p.address}")
         lines.append(
             build_ai_discussion_text(
                 p,
