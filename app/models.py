@@ -262,3 +262,56 @@ class CaseSearchHistoryRecord(BaseModel):
     last_status_synced_at: str = Field(default="", description="최근 낙찰/진행현황 동기화 일시")
 
 
+class ScreeningResult(BaseModel):
+    """안전 경매 매물 스크리닝(SafePropertyScreener) 판정 결과"""
+    is_safe: bool = Field(..., description="안전 매물 필터링 조건 전체 통과 여부")
+    safety_score: int = Field(default=0, description="안전 점수 (0~100)")
+    summary_tags: List[str] = Field(
+        default_factory=list,
+        description="필터 통과 근거 요약 태그 (예: ['1회유찰', '시세대비-20%', '선순위임차인없음', '소유자점유'])",
+    )
+    rejection_reasons: List[str] = Field(
+        default_factory=list,
+        description="필터 미통과 시 상세 제외 사유 목록",
+    )
+    min_bid_to_appraisal_ratio: float = Field(
+        default=1.0,
+        description="감정가 대비 최저매각가격 비율 (예: 0.80)",
+    )
+    market_discount_ratio: Optional[float] = Field(
+        default=None,
+        description="시세(최근 실거래가 또는 KB시세 하한가) 대비 최저가 할인율 (예: 0.20 -> 20% 저렴)",
+    )
+    reference_market_price: Optional[int] = Field(
+        default=None,
+        description="비교 기준 시세(최근 실거래가 또는 KB시세 하한가, 원)",
+    )
+
+
+class WatchlistPoolItem(BaseModel):
+    """관심 매물 풀(Watchlist Pool) 적재 레코드 (복합 키: case_no + item_no)"""
+    case_no: str = Field(..., description="사건번호 (예: 2026타경104821)")
+    item_no: int = Field(default=1, description="물건번호 (기본 1)")
+    court_code: str = Field(default="000210", description="법원코드")
+    court_name: str = Field(default="", description="관할법원")
+    complex_name: str = Field(default="", description="단지명")
+    address: str = Field(default="", description="소재지 주소")
+    property_type: str = Field(default="아파트", description="물건 유형 (아파트/주상복합)")
+    exclusive_area_m2: float = Field(default=0.0, description="전용면적(㎡)")
+    appraisal_price: int = Field(default=0, description="감정가(원)")
+    min_bid_price: int = Field(default=0, description="최저매각가격(원)")
+    reference_market_price: int = Field(default=0, description="기준 시세(실거래가/KB하한가, 원)")
+    failed_count: int = Field(default=0, description="유찰 횟수")
+    auction_date: str = Field(default="", description="매각기일 (YYYY-MM-DD)")
+    auction_status: str = Field(default="진행중", description="법원 경매 진행상태 (진행중/낙찰/취하/변경 등)")
+    status: str = Field(
+        default="NEW",
+        description="관심 풀 상태 ('NEW': 신규 발굴, 'WATCHING': 관심 확정, 'CLOSED': 매각/취하/변경 종료)",
+    )
+    safety_score: int = Field(default=0, description="안전 점수 (0~100)")
+    summary_tags: List[str] = Field(default_factory=list, description="안전 매물 요약 태그 리스트")
+    created_at: str = Field(default="", description="최초 풀 적재 일시")
+    updated_at: str = Field(default="", description="최근 상태 갱신 일시")
+
+
+

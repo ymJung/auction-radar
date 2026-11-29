@@ -10,7 +10,12 @@ from app.analyzer import (
     validate_property_sanity,
 )
 from app.config import settings
-from app.models import AuctionProperty, CaseSearchHistoryRecord, WinningBidRecord
+from app.models import (
+    AuctionProperty,
+    CaseSearchHistoryRecord,
+    WatchlistPoolItem,
+    WinningBidRecord,
+)
 from app.scrapers.parsers import (
     CourtAuctionParser,
     clean_scraped_address,
@@ -128,6 +133,35 @@ def init_db() -> None:
                     payload_json LONGTEXT NOT NULL,
                     PRIMARY KEY (court_code, case_no, item_no),
                     INDEX idx_search_last (last_searched_at)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+                """
+            )
+
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS watchlist_pool (
+                    case_no VARCHAR(64) NOT NULL,
+                    item_no INT NOT NULL DEFAULT 1,
+                    court_code VARCHAR(16) NOT NULL DEFAULT '000210',
+                    court_name VARCHAR(64) NOT NULL DEFAULT '',
+                    complex_name VARCHAR(128) NOT NULL DEFAULT '',
+                    address VARCHAR(255) NOT NULL DEFAULT '',
+                    property_type VARCHAR(64) NOT NULL DEFAULT '아파트',
+                    exclusive_area_m2 DOUBLE NOT NULL DEFAULT 0.0,
+                    appraisal_price BIGINT NOT NULL DEFAULT 0,
+                    min_bid_price BIGINT NOT NULL DEFAULT 0,
+                    failed_count INT NOT NULL DEFAULT 0,
+                    auction_date VARCHAR(32) NOT NULL DEFAULT '',
+                    auction_status VARCHAR(64) NOT NULL DEFAULT '진행중',
+                    status VARCHAR(32) NOT NULL DEFAULT 'NEW',
+                    safety_score INT NOT NULL DEFAULT 0,
+                    summary_tags_json TEXT NOT NULL,
+                    payload_json LONGTEXT NOT NULL,
+                    created_at VARCHAR(32) NOT NULL DEFAULT '',
+                    updated_at VARCHAR(32) NOT NULL DEFAULT '',
+                    PRIMARY KEY (case_no, item_no),
+                    INDEX idx_watchlist_status (status),
+                    INDEX idx_watchlist_auction_date (auction_date)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
                 """
             )
@@ -1147,6 +1181,20 @@ def update_searched_case_outcome(
         pct = int(round((prop.min_bid_price / prop.appraisal_price) * 100)) if prop.appraisal_price > 0 else 80
         outcome_note = f"{prop.status} · {prop.failed_count}회 유찰 · 매각기일({prop.auction_date}) 최저가 {prop.min_bid_price:,}원({pct}%)"
 
+    # 관심 매물 풀(watchlist_pool)에 등록된 물건이면 상태값(매각기일, 최저가, 진행상태 및 종료 시 CLOSED 전환) 동기화
+    existing_pool = get_watchlist_pool_item(prop.case_no, item_no=prop.item_no)
+    if existing_pool:
+        from app.screener import is_closed_auction_status
+        next_pool_status = "CLOSED" if is_closed_auction_status(prop.status, prop.winning_bid_price) else existing_pool.status
+        update_watchlist_pool_status(
+            case_no=prop.case_no,
+            item_no=prop.item_no,
+            new_status=next_pool_status,
+            auction_date=prop.auction_date,
+            min_bid_price=prop.min_bid_price,
+            auction_status=prop.status,
+        )
+
     return record_case_search_history(
         prop=prop,
         source="manual_update",
@@ -1182,5 +1230,316 @@ def ensure_seeded() -> None:
     reverify_and_sync_all_stored_properties(enable_network=False)
     # 검색했던 사건번호 히스토리 백필 및 이후 낙찰·유찰 진행 상황 자동 동기화
     sync_searched_cases_auction_status(enable_network=False)
+    # 안전 매물 자동 스크리닝 및 관심 매물 풀(watchlist_pool) 적재 동기화
+    screen_and_sync_watchlist_pool()
+
+
+def upsert_watchlist_pool_item(
+    item: WatchlistPoolItem,
+) -> tuple[WatchlistPoolItem, bool]:
+    """
+    사건번호 + 물건번호(case_no + item_no)를 복합 키로 사용하여 관심 매물 풀(watchlist_pool)에 적재(Upsert)합니다.
+    - 이미 풀에 존재하는 물건은 상태값(매각기일, 최저가, 진행상태)만 업데이트하고 기존 풀 상태(WATCHING 등)를 보존합니다.
+    - 단, 경매 진행상태가 매각(낙찰), 취하, 변경 등으로 종료된 경우 풀 상태(status)를 자동으로 'CLOSED'로 전환합니다.
+    - 신규 발굴된 물건은 status='NEW'로 등록되며 (item, True)를 반환합니다.
+    """
+    import json
+    from app.screener import is_closed_auction_status
+
+    init_db()
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    norm_case = normalize_case_no(item.case_no)
+    item_no = int(item.item_no or 1)
+    item.case_no = norm_case
+    item.item_no = item_no
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT payload_json, status, created_at FROM watchlist_pool WHERE case_no = %s AND item_no = %s",
+                (norm_case, item_no),
+            )
+            existing_row = cur.fetchone()
+
+            is_closed = is_closed_auction_status(item.auction_status) or item.status == "CLOSED"
+
+            if existing_row:
+                existing_item = WatchlistPoolItem.model_validate_json(existing_row["payload_json"])
+                # 이미 풀에 존재하는 물건: 매각기일, 최저가, 진행상태(및 유찰횟수)만 업데이트
+                existing_item.auction_date = item.auction_date or existing_item.auction_date
+                existing_item.min_bid_price = item.min_bid_price or existing_item.min_bid_price
+                existing_item.auction_status = item.auction_status or existing_item.auction_status
+                existing_item.failed_count = item.failed_count
+                if is_closed:
+                    existing_item.status = "CLOSED"
+                existing_item.updated_at = now_str
+
+                cur.execute(
+                    """
+                    UPDATE watchlist_pool
+                    SET auction_date = %s,
+                        min_bid_price = %s,
+                        failed_count = %s,
+                        auction_status = %s,
+                        status = %s,
+                        payload_json = %s,
+                        updated_at = %s
+                    WHERE case_no = %s AND item_no = %s
+                    """,
+                    (
+                        existing_item.auction_date,
+                        existing_item.min_bid_price,
+                        existing_item.failed_count,
+                        existing_item.auction_status,
+                        existing_item.status,
+                        existing_item.model_dump_json(),
+                        now_str,
+                        norm_case,
+                        item_no,
+                    ),
+                )
+                conn.commit()
+                return existing_item, False
+
+            # 신규 등록 물건
+            item.status = "CLOSED" if is_closed else (item.status or "NEW")
+            item.created_at = item.created_at or now_str
+            item.updated_at = now_str
+            tags_json = json.dumps(item.summary_tags, ensure_ascii=False)
+
+            cur.execute(
+                """
+                INSERT INTO watchlist_pool (
+                    case_no, item_no, court_code, court_name, complex_name, address,
+                    property_type, exclusive_area_m2, appraisal_price, min_bid_price,
+                    failed_count, auction_date, auction_status, status, safety_score,
+                    summary_tags_json, payload_json, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    item.case_no,
+                    item.item_no,
+                    item.court_code,
+                    item.court_name,
+                    item.complex_name,
+                    item.address,
+                    item.property_type,
+                    item.exclusive_area_m2,
+                    item.appraisal_price,
+                    item.min_bid_price,
+                    item.failed_count,
+                    item.auction_date,
+                    item.auction_status,
+                    item.status,
+                    item.safety_score,
+                    tags_json,
+                    item.model_dump_json(),
+                    item.created_at,
+                    item.updated_at,
+                ),
+            )
+        conn.commit()
+    return item, (item.status == "NEW")
+
+
+def load_watchlist_pool(status: Optional[str] = None) -> List[WatchlistPoolItem]:
+    """관심 매물 풀(watchlist_pool)에 등록된 매물 목록을 조회합니다 (status 필터 옵션: NEW / WATCHING / CLOSED)."""
+    init_db()
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            if status:
+                cur.execute(
+                    "SELECT payload_json FROM watchlist_pool WHERE status = %s ORDER BY safety_score DESC, auction_date ASC",
+                    (status.upper().strip(),),
+                )
+            else:
+                cur.execute(
+                    "SELECT payload_json FROM watchlist_pool ORDER BY FIELD(status, 'NEW', 'WATCHING', 'CLOSED'), safety_score DESC, auction_date ASC"
+                )
+            rows = cur.fetchall()
+    return [WatchlistPoolItem.model_validate_json(r["payload_json"]) for r in rows]
+
+
+def get_watchlist_pool_item(case_no: str, item_no: int = 1) -> Optional[WatchlistPoolItem]:
+    """복합 키(case_no + item_no)로 관심 매물 풀 단건을 조회합니다."""
+    norm_case, parsed_item = parse_case_no_and_item_no(case_no)
+    resolved_item = item_no if (item_no != 1 or parsed_item is None) else parsed_item
+    init_db()
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT payload_json FROM watchlist_pool WHERE case_no = %s AND item_no = %s",
+                (norm_case, resolved_item),
+            )
+            row = cur.fetchone()
+    if not row:
+        return None
+    return WatchlistPoolItem.model_validate_json(row["payload_json"])
+
+
+def update_watchlist_pool_status(
+    case_no: str,
+    item_no: int = 1,
+    new_status: str = "WATCHING",
+    auction_date: Optional[str] = None,
+    min_bid_price: Optional[int] = None,
+    auction_status: Optional[str] = None,
+) -> Optional[WatchlistPoolItem]:
+    """
+    관심 매물 풀에 등록된 물건의 상태(NEW / WATCHING / CLOSED) 또는 진행 상태값을 변경합니다.
+    """
+    from app.screener import is_closed_auction_status
+
+    valid_statuses = {"NEW", "WATCHING", "CLOSED"}
+    normalized_status = new_status.upper().strip()
+    if normalized_status not in valid_statuses:
+        raise ValueError(f"유효하지 않은 관심 풀 상태입니다: {new_status} (허용: NEW, WATCHING, CLOSED)")
+
+    existing = get_watchlist_pool_item(case_no, item_no=item_no)
+    if not existing:
+        return None
+
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    if auction_date is not None:
+        existing.auction_date = auction_date
+    if min_bid_price is not None and min_bid_price > 0:
+        existing.min_bid_price = min_bid_price
+    if auction_status is not None:
+        existing.auction_status = auction_status
+
+    if auction_status and is_closed_auction_status(auction_status):
+        existing.status = "CLOSED"
+    else:
+        existing.status = normalized_status
+    existing.updated_at = now_str
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE watchlist_pool
+                SET auction_date = %s,
+                    min_bid_price = %s,
+                    auction_status = %s,
+                    status = %s,
+                    payload_json = %s,
+                    updated_at = %s
+                WHERE case_no = %s AND item_no = %s
+                """,
+                (
+                    existing.auction_date,
+                    existing.min_bid_price,
+                    existing.auction_status,
+                    existing.status,
+                    existing.model_dump_json(),
+                    now_str,
+                    existing.case_no,
+                    existing.item_no,
+                ),
+            )
+        conn.commit()
+    return existing
+
+
+def delete_watchlist_pool_item(case_no: str, item_no: int = 1) -> bool:
+    """관심 매물 풀에서 특정 사건번호 + 물건번호 레코드를 삭제합니다."""
+    norm_case, parsed_item = parse_case_no_and_item_no(case_no)
+    resolved_item = item_no if (item_no != 1 or parsed_item is None) else parsed_item
+    init_db()
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            affected = cur.execute(
+                "DELETE FROM watchlist_pool WHERE case_no = %s AND item_no = %s",
+                (norm_case, resolved_item),
+            )
+        conn.commit()
+    return affected > 0
+
+
+def screen_and_sync_watchlist_pool(
+    properties: Optional[List[Any]] = None,
+    screener: Optional[Any] = None,
+) -> dict[str, Any]:
+    """
+    경매 데이터 수집 파이프라인 배치 직후 실행되어:
+    1) 기존 관심 매물 풀(watchlist_pool)에 등록된 물건 중 매각(낙찰), 취하, 변경 등으로 종료된 매물을 자동으로 'CLOSED'로 상태 전환하고,
+    2) SafePropertyScreener의 4대 안전 매물 조건을 통과한 매물을 복합 키(case_no + item_no)로 Upsert하며,
+    3) 신규 발굴('NEW')된 매물 리스트와 전체 동기화 통계를 반환합니다.
+    """
+    from app.screener import SafePropertyScreener, is_closed_auction_status
+
+    init_db()
+    active_screener: SafePropertyScreener = screener or SafePropertyScreener()
+    target_props = properties if properties is not None else load_all_properties(attractive_only=False)
+
+    existing_pool_map = {
+        (item.case_no, item.item_no): item
+        for item in load_watchlist_pool()
+    }
+
+    new_items: List[WatchlistPoolItem] = []
+    updated_items: List[WatchlistPoolItem] = []
+    closed_items: List[WatchlistPoolItem] = []
+    safe_count = 0
+
+    for prop in target_props:
+        if isinstance(prop, AuctionProperty):
+            c_no = normalize_case_no(prop.case_no)
+            i_no = int(prop.item_no or 1)
+            a_date = prop.auction_date
+            m_bid = prop.min_bid_price
+            a_status = prop.status
+            win_price = prop.winning_bid_price
+        elif isinstance(prop, dict):
+            c_no = normalize_case_no(str(prop.get("case_no") or ""))
+            i_no = int(prop.get("item_no") or 1)
+            a_date = str(prop.get("auction_date") or "")
+            m_bid = int(prop.get("min_bid_price") or 0)
+            a_status = str(prop.get("auction_status") or prop.get("status") or "진행중")
+            win_price = prop.get("winning_bid_price")
+        else:
+            continue
+
+        # 1) 기존 풀에 이미 등록되어 있는 물건이 낙찰/취하/변경 등으로 종료된 경우 자동 'CLOSED' 전환
+        if (c_no, i_no) in existing_pool_map and is_closed_auction_status(a_status, win_price):
+            resolved_a_status = "낙찰" if (win_price and win_price > 0 and a_status == "진행중") else a_status
+            closed_item = update_watchlist_pool_status(
+                case_no=c_no,
+                item_no=i_no,
+                new_status="CLOSED",
+                auction_date=a_date or None,
+                min_bid_price=m_bid if m_bid > 0 else None,
+                auction_status=resolved_a_status,
+            )
+            if closed_item:
+                closed_items.append(closed_item)
+            continue
+
+        # 2) 안전 매물 스크리닝 평가
+        res = active_screener.screen(prop)
+        if not res.is_safe:
+            continue
+
+        safe_count += 1
+        pool_candidate = active_screener.to_watchlist_item(prop, screening_result=res)
+        saved_item, is_newly_inserted = upsert_watchlist_pool_item(pool_candidate)
+        if is_newly_inserted:
+            new_items.append(saved_item)
+        elif saved_item.status == "CLOSED":
+            closed_items.append(saved_item)
+        else:
+            updated_items.append(saved_item)
+
+    return {
+        "total_evaluated": len(target_props),
+        "safe_count": safe_count,
+        "new_count": len(new_items),
+        "updated_count": len(updated_items),
+        "closed_count": len(closed_items),
+        "new_items": new_items,
+        "updated_items": updated_items,
+        "closed_items": closed_items,
+    }
+
 
 

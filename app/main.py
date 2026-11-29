@@ -20,18 +20,32 @@ from app.config import settings
 from app.database import (
     ensure_seeded,
     get_or_analyze_property_by_case_no,
+    get_watchlist_pool_item,
     load_all_properties,
     load_case_search_history,
     load_property_by_case_no,
+    load_watchlist_pool,
     load_winning_history,
     load_winning_record_by_case_no,
     record_new_winning_bid,
     reverify_and_sync_all_stored_properties,
     save_pipeline_results,
+    screen_and_sync_watchlist_pool,
     sync_searched_cases_auction_status,
     update_searched_case_outcome,
+    update_watchlist_pool_status,
 )
-from app.models import AuctionProperty, CaseSearchHistoryRecord, WinningBidRecord
+from app.models import (
+    AuctionProperty,
+    CaseSearchHistoryRecord,
+    WatchlistPoolItem,
+    WinningBidRecord,
+)
+from app.screener import (
+    SafePropertyScreener,
+    ScreeningConfig,
+    format_watchlist_alert_message,
+)
 from app.scrapers.parsers import normalize_case_no
 from app.scrapers.pipeline import (
     build_pipeline_execution_steps,
@@ -46,6 +60,7 @@ from app.telegram_notifier import (
     send_telegram_case_analysis,
     send_telegram_report,
     send_telegram_summary_table,
+    send_watchlist_new_items_alert,
 )
 from app.weekly_job import run_weekly_scrape_and_notify
 
@@ -623,20 +638,146 @@ async def trigger_scrape_and_analyze(send_telegram: bool = False) -> Dict[str, A
     save_pipeline_results(props, history)
     all_synced = reverify_and_sync_all_stored_properties(enable_network=True)
     searched_synced = sync_searched_cases_auction_status(enable_network=True)
+    watchlist_sync = screen_and_sync_watchlist_pool(all_synced)
     history = load_winning_history()
     attractive = [p for p in all_synced if p.is_attractive]
 
     tg_result: Optional[Dict[str, Any]] = None
+    watchlist_alert: Optional[Dict[str, Any]] = None
     if send_telegram:
         tg_result = await send_telegram_report(attractive, history)
+        if watchlist_sync["new_items"]:
+            watchlist_alert = await send_watchlist_new_items_alert(watchlist_sync["new_items"])
 
     return {
         "ok": True,
         "total_scraped": len(all_synced),
         "attractive_count": len(attractive),
+        "watchlist_safe_count": watchlist_sync["safe_count"],
+        "watchlist_new_count": watchlist_sync["new_count"],
         "history_count": len(history),
         "search_history_count": len(searched_synced),
         "telegram": tg_result,
+        "watchlist_alert": watchlist_alert,
+    }
+
+
+class WatchlistScreenRequest(BaseModel):
+    target_districts: Optional[List[str]] = None
+    min_failed_count: Optional[int] = None
+    max_min_bid_to_appraisal_ratio: Optional[float] = None
+    min_market_discount_ratio: Optional[float] = None
+    send_telegram: bool = False
+
+
+class WatchlistStatusUpdateRequest(BaseModel):
+    case_no: str
+    item_no: int = 1
+    status: str = "WATCHING"
+    auction_date: Optional[str] = None
+    min_bid_price: Optional[int] = None
+    auction_status: Optional[str] = None
+
+
+@app.get("/api/watchlist")
+async def get_watchlist_pool_endpoint(
+    status: Optional[str] = Query(
+        default=None,
+        description="관심 풀 상태 필터 (NEW / WATCHING / CLOSED, 미지정 시 전체)",
+    ),
+) -> Dict[str, Any]:
+    """
+    안전 경매 매물 스크리닝을 통과하여 관심 풀(watchlist_pool)에 적재된 매물 목록 및 상태별 통계를 반환합니다.
+    """
+    ensure_seeded()
+    all_items = load_watchlist_pool()
+    filtered_items = load_watchlist_pool(status=status) if status else all_items
+    new_cnt = sum(1 for i in all_items if i.status == "NEW")
+    watching_cnt = sum(1 for i in all_items if i.status == "WATCHING")
+    closed_cnt = sum(1 for i in all_items if i.status == "CLOSED")
+    return {
+        "ok": True,
+        "count": len(filtered_items),
+        "total_pool_count": len(all_items),
+        "new_count": new_cnt,
+        "watching_count": watching_cnt,
+        "closed_count": closed_cnt,
+        "items": [item.model_dump() for item in filtered_items],
+    }
+
+
+@app.post("/api/watchlist/screen")
+async def trigger_watchlist_screening_endpoint(
+    payload: Optional[WatchlistScreenRequest] = None,
+) -> Dict[str, Any]:
+    """
+    수집된 경매 매물에 대해 SafePropertyScreener를 실행하여 관심 풀(watchlist_pool)에 Upsert 적재하고,
+    'NEW' 상태로 신규 적재된 물건이 있을 경우 요약 알림 텍스트(및 선택적 텔레그램 알림)를 반환합니다.
+    """
+    ensure_seeded()
+    req = payload or WatchlistScreenRequest()
+    cfg = ScreeningConfig()
+    if req.target_districts is not None:
+        cfg.target_districts = tuple(req.target_districts)
+    if req.min_failed_count is not None:
+        cfg.min_failed_count = req.min_failed_count
+    if req.max_min_bid_to_appraisal_ratio is not None:
+        cfg.max_min_bid_to_appraisal_ratio = req.max_min_bid_to_appraisal_ratio
+    if req.min_market_discount_ratio is not None:
+        cfg.min_market_discount_ratio = req.min_market_discount_ratio
+
+    screener = SafePropertyScreener(config=cfg)
+    sync_res = screen_and_sync_watchlist_pool(screener=screener)
+    new_items: List[WatchlistPoolItem] = sync_res["new_items"]
+    alert_text = format_watchlist_alert_message(new_items)
+
+    tg_alert_res: Optional[Dict[str, Any]] = None
+    if req.send_telegram and new_items:
+        tg_alert_res = await send_watchlist_new_items_alert(new_items)
+
+    return {
+        "ok": True,
+        "total_evaluated": sync_res["total_evaluated"],
+        "safe_count": sync_res["safe_count"],
+        "new_count": sync_res["new_count"],
+        "updated_count": sync_res["updated_count"],
+        "closed_count": sync_res["closed_count"],
+        "new_items": [i.model_dump() for i in new_items],
+        "alert_summary_text": alert_text,
+        "telegram": tg_alert_res,
+    }
+
+
+@app.post("/api/watchlist/status")
+@app.patch("/api/watchlist/status")
+async def update_watchlist_item_status_endpoint(
+    payload: WatchlistStatusUpdateRequest,
+) -> Dict[str, Any]:
+    """
+    관심 매물 풀(watchlist_pool)에 등록된 물건의 상태(NEW / WATCHING / CLOSED) 또는 진행 상태값을 업데이트합니다.
+    """
+    ensure_seeded()
+    try:
+        updated = update_watchlist_pool_status(
+            case_no=payload.case_no,
+            item_no=payload.item_no,
+            new_status=payload.status,
+            auction_date=payload.auction_date,
+            min_bid_price=payload.min_bid_price,
+            auction_status=payload.auction_status,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if not updated:
+        raise HTTPException(
+            status_code=404,
+            detail=f"관심 매물 풀에서 [{payload.case_no} (물건번호 {payload.item_no})] 매물을 찾을 수 없습니다.",
+        )
+
+    return {
+        "ok": True,
+        "item": updated.model_dump(),
     }
 
 

@@ -8,55 +8,63 @@
   <style>
     body { font-family: 'Pretendard', -apple-system, BlinkMacSystemFont, system-ui, sans-serif; }
     .badge-glow { box-shadow: 0 0 15px rgba(16, 185, 129, 0.25); }
+    #main-app-header {
+      transition: transform 0.28s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.28s ease;
+      will-change: transform;
+    }
+    #main-app-header.header-hidden {
+      transform: translateY(-105%);
+      pointer-events: none;
+    }
   </style>
 </head>
 <body class="bg-slate-950 text-slate-100 min-h-screen">
-  <!-- 상단 네비게이션 -->
-  <header class="border-b border-slate-800 bg-slate-900/95 backdrop-blur sticky top-0 z-30">
-    <div class="max-w-7xl mx-auto px-4 pt-4 pb-3 flex flex-col gap-3">
-      <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+  <!-- 상단 네비게이션 (스크롤 다운 시 자동 숨김, 스크롤 업 시 표시) -->
+  <header id="main-app-header" class="border-b border-slate-800 bg-slate-900/95 backdrop-blur sticky top-0 z-30 transition-transform duration-300 ease-in-out">
+    <div class="max-w-7xl mx-auto px-3 sm:px-4 pt-2.5 pb-2 md:pt-4 md:pb-3 flex flex-col gap-2 md:gap-3">
+      <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-2 md:gap-4">
         <div>
-          <div class="flex items-center gap-2.5">
-            <span class="inline-flex items-center justify-center w-9 h-9 rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 font-bold text-lg">⚖️</span>
-            <h1 class="text-xl md:text-2xl font-extrabold tracking-tight text-white">
-              AuctionRadar <span class="text-emerald-400 font-semibold text-base ml-1">매력 경매물건 필터링 & 입찰가 추천 엔진</span>
+          <div class="flex items-center gap-2">
+            <span class="inline-flex items-center justify-center w-7 h-7 md:w-9 md:h-9 rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 font-bold text-sm md:text-lg">⚖️</span>
+            <h1 class="text-base sm:text-xl md:text-2xl font-extrabold tracking-tight text-white">
+              AuctionRadar <span class="text-emerald-400 font-semibold text-xs sm:text-base ml-1">매력 경매물건 필터링 & 입찰가 추천 엔진</span>
             </h1>
           </div>
-          <p class="text-xs md:text-sm text-slate-400 mt-1">
+          <p class="hidden md:block text-xs md:text-sm text-slate-400 mt-1">
             핵심 조건: <strong class="text-emerald-300">임차인 없음 · 소유자 거주 중 · 권리상 하자 없음 · 미납관리비 검증</strong> + <strong class="text-sky-300">6대 부동산 데이터 교차분석 & 낙찰가 추적</strong>
           </p>
         </div>
-        <div class="flex flex-wrap items-center gap-2.5">
+        <div class="flex flex-wrap items-center gap-1.5 md:gap-2.5">
           <button onclick="switchMainView('summary')" id="btn-header-summary"
-            class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-sm font-extrabold text-white shadow-lg shadow-emerald-600/25 transition flex items-center gap-1.5">
+            class="px-2.5 py-1.5 md:px-4 md:py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs md:text-sm font-extrabold text-white shadow-lg shadow-emerald-600/25 transition flex items-center gap-1">
             <span>📑</span> <span>간편 요약표 한눈에 보기 ({{ stats.summary_count }})</span>
           </button>
           <button onclick="openBulkAiModal(true)" id="btn-bulk-ai"
-            class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-sm font-semibold text-white shadow-lg shadow-indigo-600/25 transition flex items-center gap-1.5">
+            class="px-2.5 py-1.5 md:px-4 md:py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs md:text-sm font-semibold text-white shadow-lg shadow-indigo-600/25 transition flex items-center gap-1">
             <span>🤖</span> <span>매력 매물 전체 AI 토론용 텍스트 추출</span>
           </button>
           <button onclick="runScrapePipeline()" id="btn-scrape"
-            class="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sm font-medium text-slate-200 transition flex items-center gap-1.5">
+            class="px-2.5 py-1.5 md:px-4 md:py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs md:text-sm font-medium text-slate-200 transition flex items-center gap-1">
             <span>🔄</span> <span>6대 사이트 스크래핑 & 재분석</span>
           </button>
           <button onclick="sendTelegramReport()" id="btn-telegram"
-            class="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-sm font-semibold text-white shadow-lg shadow-sky-600/25 transition flex items-center gap-1.5">
+            class="px-2.5 py-1.5 md:px-4 md:py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs md:text-sm font-semibold text-white shadow-lg shadow-sky-600/25 transition flex items-center gap-1">
             <span>✈️</span> <span>텔레그램으로 추천 리포트 전송</span>
           </button>
         </div>
       </div>
 
       <!-- 상단 최상위 화면 전환 탭 바 (메인 상세/분석 화면 vs 간편 요약표 화면) -->
-      <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800/80">
+      <div class="flex flex-wrap items-center gap-1.5 md:gap-2 pt-1.5 md:pt-2 border-t border-slate-800/80">
         <button type="button" onclick="switchMainView('main')" id="nav-tab-main"
-          class="px-4 py-2 rounded-xl text-sm font-extrabold bg-emerald-600 text-white shadow-md shadow-emerald-600/25 transition flex items-center gap-2">
+          class="px-3 py-1.5 md:px-4 md:py-2 rounded-xl text-xs md:text-sm font-extrabold bg-emerald-600 text-white shadow-md shadow-emerald-600/25 transition flex items-center gap-1.5">
           <span>🏠</span>
           <span>메인 화면 (정밀분석 · 6대 사이트 상세정보)</span>
         </button>
         <button type="button" onclick="switchMainView('summary')" id="nav-tab-summary"
-          class="px-4 py-2 rounded-xl text-sm font-bold bg-slate-800/90 hover:bg-indigo-600/80 text-indigo-200 hover:text-white border border-indigo-500/40 transition flex items-center gap-2">
+          class="px-3 py-1.5 md:px-4 md:py-2 rounded-xl text-xs md:text-sm font-bold bg-slate-800/90 hover:bg-indigo-600/80 text-indigo-200 hover:text-white border border-indigo-500/40 transition flex items-center gap-1.5">
           <span>📑</span>
-          <span>간편 요약표 탭 (사건번호 · 경매일 · 위치 · 타입 · 평수 · 최저금액 · 보수적추천가 · 낙찰금액)</span>
+          <span>간편 요약표 탭 <span class="hidden sm:inline">(사건번호 · 경매일 · 위치 · 타입 · 평수 · 최저금액 · 보수적추천가 · 낙찰금액)</span></span>
           <span class="px-2 py-0.5 rounded-full text-xs font-extrabold bg-indigo-500/30 text-indigo-200">{{ stats.summary_count }}건</span>
         </button>
       </div>
@@ -2251,6 +2259,47 @@
         showToast('❌ 결과 업데이트 실패', false);
       }
     }
+
+    // 모바일/데스크톱 스크롤 시 상단 헤더 자동 숨김 & 복원 (Smart Auto-Hide Header)
+    (function initAutoHideHeader() {
+      const header = document.getElementById('main-app-header');
+      if (!header) return;
+
+      let lastScrollY = window.scrollY || window.pageYOffset || 0;
+      let ticking = false;
+      const hideThreshold = 56; // 상단 56px 이상 내려갔을 때부터 숨김 동작
+      const downDeltaMin = 6;   // 아래로 스크롤 감지 최소 픽셀
+      const upDeltaMin = 10;    // 위로 스크롤 복원 최소 픽셀 (모바일 터치 떨림 방지)
+
+      function updateHeaderVisibility() {
+        const currentScrollY = Math.max(0, window.scrollY || window.pageYOffset || 0);
+        const diff = currentScrollY - lastScrollY;
+
+        if (currentScrollY <= hideThreshold) {
+          header.classList.remove('header-hidden', '-translate-y-full');
+        } else if (diff > downDeltaMin) {
+          // 아래로 스크롤 중 -> 헤더 숨김
+          header.classList.add('header-hidden', '-translate-y-full');
+        } else if (diff < -upDeltaMin) {
+          // 위로 스크롤 중 -> 헤더 다시 표시
+          header.classList.remove('header-hidden', '-translate-y-full');
+        }
+
+        lastScrollY = currentScrollY;
+        ticking = false;
+      }
+
+      window.addEventListener(
+        'scroll',
+        function () {
+          if (!ticking) {
+            window.requestAnimationFrame(updateHeaderVisibility);
+            ticking = true;
+          }
+        },
+        { passive: true }
+      );
+    })();
   </script>
 </body>
 </html>

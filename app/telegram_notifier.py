@@ -19,12 +19,19 @@ from app.database import (
     load_all_properties,
     load_case_search_history,
     load_property_by_case_no,
+    load_watchlist_pool,
     load_winning_history,
     load_winning_record_by_case_no,
     save_pipeline_results,
     sync_searched_cases_auction_status,
 )
-from app.models import AuctionProperty, CaseSearchHistoryRecord, WinningBidRecord
+from app.models import (
+    AuctionProperty,
+    CaseSearchHistoryRecord,
+    WatchlistPoolItem,
+    WinningBidRecord,
+)
+from app.screener import format_watchlist_alert_message
 from app.scrapers.parsers import format_case_with_item, normalize_case_no
 from app.scrapers.pipeline import run_scraping_and_analysis_pipeline
 
@@ -851,6 +858,86 @@ async def send_telegram_summary_table(sub_filter: str = "all") -> Dict[str, Any]
         "bot_username": used_bot_username,
         "chat_id": masked_chat_id,
         "message_id": data["result"]["message_id"],
+    }
+
+
+async def send_watchlist_new_items_alert(
+    new_items: List[WatchlistPoolItem],
+) -> Dict[str, Any]:
+    """
+    일일/주간 경매 데이터 수집 및 스크리닝 배치 직후, 'NEW' 상태로 신규 적재된 안전 매물이 있을 경우
+    요약 리스트(사건번호, 단지명, 전용면적, 감정가/최저가, 매각기일, 안전 태그)를 텔레그램으로 발송합니다.
+    """
+    if not new_items:
+        return {
+            "ok": True,
+            "skipped": True,
+            "new_count": 0,
+            "message": "신규 발굴(NEW)된 안전 매물이 없어 알림 발송을 생략합니다.",
+        }
+
+    chat_id, active_token = get_bot2_credentials()
+    alert_text = format_watchlist_alert_message(new_items)
+    buttons: List[List[Dict[str, str]]] = []
+    for item in new_items[:10]:
+        case_label = (
+            f"{item.case_no} (물건번호 {item.item_no})"
+            if item.item_no > 1
+            else item.case_no
+        )
+        buttons.append(
+            [
+                {
+                    "text": f"🛡 [{case_label}] {item.complex_name} 상세보기",
+                    "callback_data": f"prop:{item.case_no}",
+                }
+            ]
+        )
+    buttons.append([{"text": "🏠 메인 메뉴", "callback_data": "menu:home"}])
+    kb = {"inline_keyboard": buttons}
+
+    if not chat_id or not active_token:
+        return {
+            "ok": False,
+            "new_count": len(new_items),
+            "formatted_text": alert_text,
+            "error": "~/.env 파일에 TELEGRAM_USER_ID 또는 TELEGRAM_BOT_2 토큰이 없습니다.",
+        }
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        me_resp = await client.get(f"https://api.telegram.org/bot{active_token}/getMe")
+        used_bot_username = (
+            me_resp.json().get("result", {}).get("username", "TELEGRAM_BOT_2")
+            if me_resp.status_code == 200
+            else "TELEGRAM_BOT_2"
+        )
+        r = await client.post(
+            f"https://api.telegram.org/bot{active_token}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": alert_text,
+                "parse_mode": "HTML",
+                "reply_markup": kb,
+            },
+        )
+        data = r.json()
+        if not data.get("ok"):
+            return {
+                "ok": False,
+                "new_count": len(new_items),
+                "formatted_text": alert_text,
+                "error": data.get("description", "안전 매물 알림 발송 실패"),
+            }
+
+    masked_chat_id = f"{chat_id[:3]}****" if len(chat_id) > 3 else "****"
+    return {
+        "ok": True,
+        "skipped": False,
+        "new_count": len(new_items),
+        "bot_username": used_bot_username,
+        "chat_id": masked_chat_id,
+        "message_id": data["result"]["message_id"],
+        "formatted_text": alert_text,
     }
 
 

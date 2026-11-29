@@ -44,6 +44,42 @@ class Settings:
     # 매력 매물 필터링 시 허용 가능한 최대 미납관리비 한도 (감정가의 3% 또는 1,000만원 이하)
     MAX_ACCEPTABLE_UNPAID_MGMT_FEE: int = 10_000_000
 
+    # 안전 경매 매물 스크리닝(SafePropertyScreener) 및 관심 풀(Watchlist Pool) 임계값 상수
+    SAFE_ALLOWED_PROPERTY_TYPES: tuple[str, ...] = ("아파트", "주상복합", "주상복합아파트")
+    SAFE_EXCLUDED_PROPERTY_TYPES: tuple[str, ...] = (
+        "오피스텔",
+        "빌라",
+        "다세대",
+        "연립",
+        "토지",
+        "대지",
+        "임야",
+        "상가",
+        "근린",
+        "숙박",
+        "레지던스",
+        "단독",
+        "다가구",
+    )
+    SAFE_TARGET_CITY: str = "서울"
+    # 빈 튜플이면 서울특별시 전역 허용, 특정 구 지정 시 해당 구만 필터링 (예: ("광진구", "강동구", "강남구"))
+    SAFE_TARGET_DISTRICTS: tuple[str, ...] = ()
+    SAFE_MIN_FAILED_COUNT: int = 1
+    SAFE_MAX_MIN_BID_TO_APPRAISAL_RATIO: float = 0.80
+    SAFE_MIN_MARKET_DISCOUNT_RATIO: float = 0.15
+    SAFE_SPECIAL_RIGHT_KEYWORDS: tuple[str, ...] = (
+        "유치권",
+        "법정지상권",
+        "분묘기지권",
+        "선순위 가처분",
+        "선순위가처분",
+        "선순위 가등기",
+        "선순위가등기",
+        "지분매각",
+        "지분경매",
+        "재매각",
+    )
+
     # Server Port
     HOST: str = os.getenv("HOST", "0.0.0.0")
     PORT: int = int(os.getenv("PORT", "8080"))

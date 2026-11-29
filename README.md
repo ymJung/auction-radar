@@ -45,12 +45,13 @@
 auction-radar/
 ├── .env.example               # 환경변수 설정 예시 파일 (~/.env 또는 프로젝트 .env에 설정)
 ├── app/
-│   ├── config.py              # 환경변수(~/.env, .env) 로드, 126% 보증보험 배수, 미납관리비 인수비율(75%) 등 핵심 상수
-│   ├── models.py              # Pydantic 데이터 스키마 (AuctionProperty, 6대 사이트 모델, BidRecommendation, WinningBidRecord)
+│   ├── config.py              # 환경변수(~/.env, .env) 로드, 126% 보증보험 배수, 미납관리비 인수비율(75%), 안전 매물 스크리닝 상수
+│   ├── models.py              # Pydantic 데이터 스키마 (AuctionProperty, ScreeningResult, WatchlistPoolItem 등)
+│   ├── screener.py            # 독립 안전 매물 스크리닝 모듈 (SafePropertyScreener, ScreeningConfig, 요약 태그·알림 포맷터)
 │   ├── analyzer.py            # 매력 매물 필터링 판정, 3단계 입찰가 추천 계산, 실시간 입찰 시뮬레이터 로직
-│   ├── database.py            # SQLite(data/auction_radar.db) 저장/조회 및 신규 낙찰 결과 등록 시 전체 추천가 재계산
-│   ├── telegram_notifier.py   # 텔레그램 봇 연동, 인라인/하단 고정 앱 버튼 생성 및 Long-Polling 워커
-│   ├── weekly_job.py          # 주 1회(또는 수동) 재스크래핑 + DB 갱신 + 텔레그램 발송 배치 스크립트
+│   ├── database.py            # MySQL 저장/조회, 관심 매물 풀(watchlist_pool) 복합키(case_no+item_no) Upsert 및 상태 관리
+│   ├── telegram_notifier.py   # 텔레그램 봇 연동, 신규 안전 매물(NEW) 요약 알림 발송 및 Long-Polling 워커
+│   ├── weekly_job.py          # 일일/주간 수집 배치 직후 안전 매물 자동 스크리닝 + 풀 적재 + 텔레그램 발송 배치 스크립트
 │   ├── main.py                # FastAPI 서버, 웹 대시보드 라우터, REST API, 내장 APScheduler 주간 크론잡
 │   ├── scrapers/
 │   │   ├── parsers.py         # 법원경매(현황조사서/매각물건명세서) 및 6대 부동산 사이트 HTML/XML/JSON 파서
