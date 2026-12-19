@@ -110,3 +110,43 @@ pkill -f "[u]vicorn app.main:app" || true
 # 테스트 실행
 uv run pytest -v
 ```
+
+---
+
+## 5. 카카오맵 SDK 설정 및 Tailscale 원격 접속 트러블슈팅
+
+웹 대시보드에서 카카오맵/로드뷰를 사용할 때, 특히 **Tailscale 원격 접속 환경**에서 자주 겪는 오류와 해결 체크리스트입니다.
+
+### A. 환경변수 설정
+- `~/.env` (또는 프로젝트 루트 `.env`)에 `KAKAO_JS_KEY`를 설정합니다.
+- 반드시 REST API 키가 아닌 **JavaScript 키**를 입력해야 합니다.
+- `.env`의 키 값을 새로 넣거나 변경한 경우에만 서버를 재시작하면 되며, 카카오 디벨로퍼스 콘솔 설정만 바꾼 경우에는 **서버 재시작 없이 브라우저 새로고침**으로 즉시 반영됩니다.
+
+### B. Tailscale IP(`100.x.x.x`) 등록 시 `시스템에 예약된 URL 호스트입니다` 오류
+- **원인**: Tailscale이 할당하는 IP는 인터넷 표준(RFC 6598)상 **CGNAT 예약 대역(`100.64.0.0/10`)**에 속해 카카오 디벨로퍼스에서 등록이 차단됩니다.
+- **해결**: IP 대신 **Tailscale MagicDNS 도메인**을 사용합니다.
+  - 기본 HTTP 접속: `http://<호스트명>.<tailnet>.ts.net:8080`
+  - HTTPS + 포트 생략 접속(권장): Tailscale 관리 콘솔에서 HTTPS Certificates를 켠 뒤 서버에서 아래 명령 실행
+    ```bash
+    tailscale serve --bg 8080
+    # 이후 https://<호스트명>.<tailnet>.ts.net 으로 접속
+    ```
+
+### C. 카카오 디벨로퍼스 필수 설정 2가지 (개편 콘솔 기준)
+1. **JavaScript SDK 도메인 등록** (`HTTP 401 domain mismatched` 해결)
+   - 경로: **`[앱] → [플랫폼 키] → [JavaScript 키] → JavaScript SDK 도메인`**
+   - **주의**: `[앱] → [제품 링크 관리] → [웹 도메인]`은 카카오톡 공유 링크용 설정이므로, 여기에만 등록하면 카카오맵 SDK 인증에 적용되지 않습니다.
+   - 브라우저 주소창의 `프로토콜 + 호스트 + 포트`와 정확히 일치하게 등록합니다.
+     - 예: `https://<호스트명>.<tailnet>.ts.net`, `http://<호스트명>.<tailnet>.ts.net:8080`, `http://localhost:8080`, `http://<내부LAN_IP>:8080`
+2. **카카오맵 서비스 활성화** (`HTTP 403 disabled OPEN_MAP_AND_LOCAL service` 해결)
+   - 경로: **`[제품 설정] → [카카오맵]`** → 사용 설정 **`ON`**
+
+### D. 빠른 원인 진단 (`curl`)
+카카오맵 SDK가 로드되지 않을 때 터미널에서 아래 명령으로 원인을 즉시 구분할 수 있습니다.
+```bash
+curl -sS -i -H "Referer: https://<접속도메인>/" \
+  "https://dapi.kakao.com/v2/maps/sdk.js?appkey=<KAKAO_JS_KEY>&libraries=services,clusterer&autoload=false" | head -n 15
+```
+- `HTTP 200 OK`: 정상
+- `HTTP 401` (`domain mismatched`): `JavaScript SDK 도메인` 미등록, 오타, 프로토콜/포트 불일치 또는 다른 앱의 키 사용
+- `HTTP 403` (`disabled OPEN_MAP_AND_LOCAL service`): `[제품 설정] → [카카오맵]` 활성화가 `OFF` 상태
