@@ -26,8 +26,6 @@ from app.database import (
     load_winning_record_by_case_no,
     mark_failed_searched_cases_notified,
     mark_large_apartment_alerts_notified,
-    save_pipeline_results,
-    sync_searched_cases_auction_status,
 )
 from app.models import (
     AuctionProperty,
@@ -36,8 +34,11 @@ from app.models import (
     WinningBidRecord,
 )
 from app.screener import format_watchlist_alert_message
-from app.scrapers.parsers import format_case_with_item, normalize_case_no
-from app.scrapers.pipeline import run_scraping_and_analysis_pipeline
+from app.services.collector_trigger import (
+    trigger_full_refresh,
+    trigger_status_sync,
+)
+from shared.auction_utils import format_case_with_item, normalize_case_no
 
 
 def format_eok_man(amount_won: int) -> str:
@@ -741,15 +742,19 @@ def build_history_view() -> tuple[str, Dict[str, Any]]:
 def build_search_history_view(sync_first: bool = False) -> tuple[str, Dict[str, Any]]:
     """내가 검색했던 사건번호 히스토리 및 이후 낙찰/유찰 진행 상황 추적 뷰"""
     ensure_seeded()
+    sync_job_note = ""
     if sync_first:
-        records = sync_searched_cases_auction_status(enable_network=True)
-    else:
-        records = load_case_search_history()
+        job, created = trigger_status_sync(enable_network=True, requested_by="telegram")
+        sync_job_note = (
+            f"🔄 <b>[수집기 워커에 최신 낙찰·유찰 동기화 요청 등록 (Job #{job.id})]</b>\n"
+            f"• 상태: <code>{job.status}</code> ({'신규 요청' if created else '이미 진행 중'})\n"
+        )
+    records = load_case_search_history()
 
     sold_cnt = sum(1 for r in records if r.winning_bid_price or r.current_status == "낙찰")
     active_cnt = len(records) - sold_cnt
 
-    header_prefix = "✅ <b>[검색사건 낙찰·진행현황 최신 동기화 완료!]</b>\n" if sync_first else ""
+    header_prefix = sync_job_note if sync_first else ""
     lines = [
         f"{header_prefix}🕒 <b>[내가 검색한 경매번호 히스토리 & 이후 낙찰 현황 ({len(records)}건)]</b>",
         f"• 진행/추적 중: <b>{active_cnt}건</b> | 🏆 낙찰(매각) 완료: <b>{sold_cnt}건</b>",
@@ -1760,10 +1765,15 @@ class TelegramBotPoller:
             return build_search_history_view(sync_first=True)
 
         if data == "action:scrape":
-            props, history = run_scraping_and_analysis_pipeline()
-            save_pipeline_results(props, history)
+            job, created = trigger_full_refresh(enable_network=True, requested_by="telegram")
             text, kb = build_property_list_view("attractive")
-            return f"✅ <b>6대 부동산 사이트 최신 스크래핑 & 재분석 완료!</b>\n\n{text}", kb
+            badge = "신규 수집 요청 등록" if created else "이미 수집 진행 중"
+            return (
+                f"🔄 <b>수집기 워커에 전체 데이터 최신화 요청을 보냈습니다!</b>\n"
+                f"• Job ID: <code>#{job.id}</code> ({badge} · 상태: <code>{job.status}</code>)\n"
+                f"• 수집 완료 후 DB에 자동 반영됩니다.\n\n{text}",
+                kb,
+            )
 
         if data.startswith("prop:"):
             case_no = normalize_case_no(data.split(":", 1)[1])
@@ -1825,10 +1835,14 @@ class TelegramBotPoller:
         if cleaned in ("/sync", "/낙찰업데이트", "🔄 검색사건 낙찰업데이트"):
             return build_search_history_view(sync_first=True)
         if cleaned in ("/scrape", "🔄 즉시 재스크래핑"):
-            props, history = run_scraping_and_analysis_pipeline()
-            save_pipeline_results(props, history)
+            job, created = trigger_full_refresh(enable_network=True, requested_by="telegram")
             text, kb = build_property_list_view("attractive")
-            return f"✅ <b>6대 사이트 스크래핑 및 입찰가 재산출 완료!</b>\n\n{text}", kb
+            badge = "신규 요청 등록" if created else "이미 진행 중"
+            return (
+                f"🔄 <b>수집기 워커에 전체 최신화 요청을 전달했습니다!</b>\n"
+                f"• Job ID: <code>#{job.id}</code> ({badge} · 상태: <code>{job.status}</code>)\n\n{text}",
+                kb,
+            )
 
         # 0) "/ai 2025타경 2768" 또는 "2025타경 2768 텍스트" 명령어 처리 (AI 토론용 상세 텍스트 추출)
         ai_cmd_match = re.match(

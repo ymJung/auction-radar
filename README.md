@@ -39,32 +39,45 @@
 
 ---
 
-## 2. 디렉토리 및 파일 구조 (수정 시 참고할 위치)
+## 2. 디렉토리 및 파일 구조 (수집기 · 서비스 분리 아키텍처)
+
+`AuctionRadar`는 **MySQL DB를 유일한 경계(계약 지점)**로 하여 **공유 계약(`shared/`) · 독립 수집기(`collector/`) · 서비스/봇 앱(`app/`)** 3개 패키지와 2개 독립 프로세스로 분리되어 있습니다.
 
 ```text
 auction-radar/
-├── .env.example               # 환경변수 설정 예시 파일 (~/.env 또는 프로젝트 .env에 설정)
-├── app/
-│   ├── config.py              # 환경변수(~/.env, .env) 로드, 126% 보증보험 배수, 미납관리비 인수비율(75%), 안전 매물 스크리닝 상수
-│   ├── models.py              # Pydantic 데이터 스키마 (AuctionProperty, ScreeningResult, WatchlistPoolItem 등)
-│   ├── screener.py            # 독립 안전 매물 스크리닝 모듈 (SafePropertyScreener, ScreeningConfig, 요약 태그·알림 포맷터)
-│   ├── analyzer.py            # 매력 매물 필터링 판정, 3단계 입찰가 추천 계산, 실시간 입찰 시뮬레이터 로직
-│   ├── database.py            # MySQL 저장/조회, 관심 매물 풀(watchlist_pool) 복합키(case_no+item_no) Upsert 및 상태 관리
-│   ├── telegram_notifier.py   # 텔레그램 봇 연동, 신규 안전 매물(NEW) 요약 알림 발송 및 Long-Polling 워커
-│   ├── weekly_job.py          # 일일/주간 수집 배치 직후 안전 매물 자동 스크리닝 + 풀 적재 + 텔레그램 발송 배치 스크립트
-│   ├── main.py                # FastAPI 서버, 웹 대시보드 라우터, REST API, 내장 APScheduler 주간 크론잡
-│   ├── scrapers/
-│   │   ├── parsers.py         # 법원경매(현황조사서/매각물건명세서) 및 6대 부동산 사이트 HTML/XML/JSON 파서
-│   │   └── pipeline.py        # 전체 수집·파싱 파이프라인 및 낙찰 추적 데이터 구성
+├── shared/                        # 공통 계약 계층 (웹/봇/스크래퍼 의존성 없음)
+│   ├── config.py                  # 환경변수(~/.env, .env), 정책 상수, 워커 설정
+│   ├── db.py                      # MySQL 커넥션 및 스키마 초기화 (collector_jobs/runs/heartbeat 포함)
+│   ├── models.py                  # 공유 Pydantic 스키마 (AuctionProperty, CountryHouseAuction, CollectorJob 등)
+│   ├── auction_utils.py           # 순수 파싱/정규화 유틸 (사건번호·법원코드·법정동·지분매각 판별)
+│   └── jobs_store.py              # DB 트리거 큐(collector_jobs) · 실행이력(collector_runs) · 워커 Heartbeat
+├── collector/                     # 독립 수집기 프로세스 (스케줄러 + DB 트리거 워커 + CLI)
+│   ├── sources/
+│   │   ├── courtauction.py        # 대법원 공식 API(PGJ15A/PGJ15B) 세션·상태조회 클라이언트
+│   │   ├── parsers.py             # 법원경매 및 6대 부동산 사이트 파서
+│   │   └── pipeline.py            # 6대 사이트 교차분석·단건 정밀수집 파이프라인
+│   ├── jobs/
+│   │   ├── residential.py         # 서울·경기 주거용 경매 실시간 수집
+│   │   ├── country_house.py       # 서울·경기 전원주택/단독주택 수집 & 상세/썸네일 보강
+│   │   ├── status_sync.py         # 낙찰/유찰/종료 상태 동기화 · 재검증 · 전체 갱신
+│   │   └── runner.py              # 통합 작업 실행기 (collector_runs 기록 + 진행률 갱신)
+│   ├── worker.py                  # 상시 실행 데몬 (정기 스케줄러 + 2초 주기 DB 트리거 폴링)
+│   └── cli.py                     # CLI 진입점 (`uv run python -m collector worker|run|enqueue|status`)
+├── app/                           # 유저 친화적 서비스 & 텔레그램 봇 전담 프로세스 (직접 스크래핑 금지)
+│   ├── services/
+│   │   └── collector_trigger.py   # 앱 → DB 트리거 큐 브릿지 & 수집기 상태 조회
+│   ├── analyzer.py                # 매력 매물 판정, 3단계 입찰가 추천, 자금전략 시뮬레이터, AI 토론 텍스트
+│   ├── screener.py                # 안전 매물 스크리닝(SafePropertyScreener) 및 알림 포맷터
+│   ├── database.py                # MySQL 조회 및 유저 데이터(관심풀·메모·검색기록) 저장
+│   ├── telegram_notifier.py       # 텔레그램 봇 Long-Polling 인터랙션 및 알림 발송
+│   ├── weekly_job.py              # DB 기반 정기 알림 잡 (일일 안전매물/500세대+, 주간 리포트)
+│   ├── main.py                    # FastAPI 웹 서버, 대시보드 라우터, REST API, `/api/collector/status`, `/api/jobs`
 │   └── templates/
-│       └── index.html         # Tailwind CSS 기반 반응형 웹 대시보드 UI (필터 탭, 시뮬레이터, 낙찰 기록 폼)
+│       └── index.html             # Tailwind CSS 기반 반응형 웹 대시보드 UI
 ├── scripts/
-│   └── keepalive.sh           # 세션 종료/재부팅 후에도 서버(포트 8080) 및 텔레그램 버튼 워커를 무중단 유지하는 데몬 스크립트
-├── tests/
-│   └── test_pipeline_and_api.py # 파서, 126% 룰, 필터링, API 엔드포인트 검증 pytest 스위트
-├── data/
-│   └── auction_radar.db       # SQLite 데이터베이스 (자동 생성 및 시드, .gitignore 제외)
-└── logs/                      # 실행 로그 및 PID 파일 (.gitignore 제외)
+│   ├── keepalive.sh               # 웹 앱 + 텔레그램 봇 데몬 무중단 유지 (`uvicorn app.main:app :8080`)
+│   └── keepalive_collector.sh     # 독립 수집기 워커 데몬 무중단 유지 (`python -m collector worker`)
+└── tests/                         # pytest 스위트 (분리 아키텍처/트리거 큐 테스트 포함)
 ```
 
 ---
@@ -93,19 +106,30 @@ auction-radar/
 
 ### Linux `crontab` 설정 예시 (`crontab -e`)
 ```cron
-# 1. 재부팅 시 및 5분마다 서버(웹 대시보드 + 텔레그램 앱 버튼 폴러) 생존 확인 및 자동 복구
+# 1. 웹 서비스 + 텔레그램 봇 무중단 유지 (포트 8080)
 @reboot /path/to/auction-radar/scripts/keepalive.sh
 */5 * * * * /path/to/auction-radar/scripts/keepalive.sh
 
-# 2. 매주 월요일 오전 09:00 6대 사이트 재스크래핑 및 텔레그램 리포트 자동 발송
-0 9 * * 1 cd /path/to/auction-radar && ~/.local/bin/uv run python -m app.weekly_job >> /path/to/auction-radar/logs/weekly_cron.log 2>&1
+# 2. 독립 수집기 워커(정기 스케줄러 + DB 트리거 큐 소비) 무중단 유지
+@reboot /path/to/auction-radar/scripts/keepalive_collector.sh
+*/5 * * * * /path/to/auction-radar/scripts/keepalive_collector.sh
 ```
 
-### 코드 수정 후 서버 재시작 및 테스트 방법
+### 수집기 CLI 및 서버 재시작 / 테스트 방법
 ```bash
-# 기존 서버 종료 후 keepalive 스크립트로 즉시 재기동
+# 수집기 워커 상태·스케줄·최근 실행 이력 확인
+uv run python -m collector status
+
+# 수동 1회 수집 실행 또는 트리거 큐 등록
+uv run python -m collector run residential --min-failed 1
+uv run python -m collector enqueue status-sync
+
+# 웹 앱 / 수집기 워커 재기동
 pkill -f "[u]vicorn app.main:app" || true
 ./scripts/keepalive.sh
+
+pkill -f "[p]ython -m collector worker" || true
+./scripts/keepalive_collector.sh
 
 # 테스트 실행
 uv run pytest -v

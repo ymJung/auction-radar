@@ -1,8 +1,6 @@
 from datetime import date
 from pathlib import Path
-import re
 from typing import Any, Dict, List, Optional
-from urllib.parse import quote
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.templating import Jinja2Templates
@@ -37,21 +35,22 @@ from app.database import (
     load_winning_history,
     load_winning_record_by_case_no,
     record_new_winning_bid,
-    reverify_and_sync_all_stored_properties,
-    save_pipeline_results,
     screen_and_sync_watchlist_pool,
-    sync_searched_cases_auction_status,
     update_country_house_coords,
     update_country_house_manual,
     update_property_coords,
     update_searched_case_outcome,
     update_watchlist_pool_status,
-    upsert_country_houses_bulk,
 )
 from app.models import (
     AuctionProperty,
     CaseSearchHistoryRecord,
     CountryHouseAuction,
+    JOB_STATUS_DONE,
+    JOB_TYPE_COUNTRY_HOUSE_SYNC,
+    JOB_TYPE_FULL_REFRESH,
+    JOB_TYPE_RESIDENTIAL_SYNC,
+    JOB_TYPE_STATUS_SYNC,
     WatchlistPoolItem,
     WinningBidRecord,
 )
@@ -61,15 +60,24 @@ from app.screener import (
     format_watchlist_alert_message,
     is_auction_closed_or_expired,
 )
-from app.scrapers.country_house_pipeline import (
-    enrich_country_house_detail,
-    run_country_house_sync_pipeline,
+from app.services.collector_trigger import (
+    execute_job_inline_if_worker_offline,
+    get_collector_status_summary,
+    get_country_house_sync_state,
+    get_residential_sync_state,
+    trigger_country_house_enrich,
+    trigger_country_house_sync,
+    trigger_full_refresh,
+    trigger_residential_sync,
+    trigger_status_sync,
 )
-from app.scrapers.parsers import normalize_case_no
-from app.scrapers.pipeline import (
+from shared.auction_utils import (
     build_pipeline_execution_steps,
-    run_scraping_and_analysis_pipeline,
+    clean_address_for_kakao,
+    format_kakao_map_url,
+    normalize_case_no,
 )
+from shared.jobs_store import get_collector_health, get_collector_job, list_collector_jobs
 import asyncio
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -86,39 +94,17 @@ from app.telegram_notifier import (
     send_weekly_failed_searched_cases_alert,
 )
 from app.weekly_job import (
-    run_daily_scrape_and_screen_batch,
-    run_weekly_scrape_and_notify,
+    run_daily_alert_batch,
+    run_weekly_report_notify,
 )
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.VERSION,
-    description="경매 매력매물(임차인無·소유자거주·권리하자無·미납관리비검증) 필터링 + 6대 부동산 사이트 교차분석 + 낙찰가 추적 및 입찰가 추천 서버",
+    description="경매 매력매물(임차인無·소유자거주·권리하자無·미납관리비검증) 서비스 · 입찰가 추천 · 텔레그램 봇 서버 (수집기는 독립 collector 워커로 분리)",
 )
 
 scheduler = AsyncIOScheduler()
-
-def clean_address_for_kakao(address: Optional[str]) -> str:
-    """경매 소재지 주소에서 동/층/호수 등 세부 표기를 정리해 카카오맵 검색/지오코딩용 주소를 반환합니다."""
-    raw = (address or "").strip()
-    if not raw:
-        return ""
-    cleaned = re.sub(
-        r"\s*,?\s+(?:제?\d+동|제?[A-Za-z]동|제?지하\d*층|제?\d+층|제?\d+호)(?:\s|$|-|\d).*$",
-        "",
-        raw,
-    )
-    cleaned = re.sub(r"\s+도로명\s+.*$", "", cleaned)
-    cleaned = re.sub(r"\s*\(?외\s*\d+필지\)?.*$", "", cleaned)
-    return cleaned.strip() or raw
-
-
-def format_kakao_map_url(address: Optional[str]) -> str:
-    """경매 소재지 주소에서 동/층/호수 등 세부 표기를 정리해 카카오맵 검색 URL을 생성합니다."""
-    query = clean_address_for_kakao(address)
-    if not query:
-        return ""
-    return f"https://map.kakao.com/?q={quote(query)}"
 
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
@@ -196,74 +182,133 @@ class SearchedCaseOutcomeUpdateRequest(BaseModel):
     outcome_note: Optional[str] = None
 
 
-async def _scheduled_daily_auction_status_sync() -> None:
-    """매일 17:30 대법원 법원경매정보 공식 API로 낙찰·종료·유찰·차기 매각기일 및 관심풀 상태를 자동 동기화합니다."""
-    try:
-        await asyncio.to_thread(sync_searched_cases_auction_status, None, None, True)
-        await asyncio.to_thread(screen_and_sync_watchlist_pool)
-    except Exception:
-        pass
-
-
 @app.on_event("startup")
 async def startup_event() -> None:
     ensure_seeded()
     asyncio.create_task(bot_poller.start())
     if not scheduler.running:
+        # 앱은 수집을 직접 수행하지 않고, 수집기 워커(collector)가 DB에 적재한 데이터를 읽어 알림만 발송합니다.
         scheduler.add_job(
-            run_weekly_scrape_and_notify,
-            CronTrigger(day_of_week="mon", hour=9, minute=0),
-            id="weekly_auction_scrape_notify",
+            run_weekly_report_notify,
+            CronTrigger(day_of_week="mon", hour=9, minute=5),
+            id="weekly_auction_report_notify",
             replace_existing=True,
-            kwargs={"trigger_source": "apscheduler_weekly"},
+            kwargs={"trigger_source": "app_weekly_report"},
         )
         scheduler.add_job(
-            run_daily_scrape_and_screen_batch,
-            CronTrigger(hour=9, minute=10),
+            run_daily_alert_batch,
+            CronTrigger(hour=9, minute=15),
             id="daily_large_apt_auction_alert",
             replace_existing=True,
             kwargs={
                 "send_alert": True,
-                "trigger_source": "apscheduler_daily_large_apt",
-                "enable_network": True,
+                "trigger_source": "app_daily_alert",
             },
-        )
-        scheduler.add_job(
-            _scheduled_daily_auction_status_sync,
-            CronTrigger(hour=17, minute=30),
-            id="daily_auction_outcome_sync",
-            replace_existing=True,
-        )
-        scheduler.add_job(
-            _scheduled_country_house_silent_sync,
-            CronTrigger(day_of_week="sun", hour=4, minute=0),
-            id="weekly_country_house_silent_sync",
-            replace_existing=True,
         )
         scheduler.start()
 
 
 @app.get("/api/cron/status")
 async def get_cron_status() -> Dict[str, Any]:
-    job = scheduler.get_job("weekly_auction_scrape_notify")
+    job = scheduler.get_job("weekly_auction_report_notify")
     daily_job = scheduler.get_job("daily_large_apt_auction_alert")
-    outcome_job = scheduler.get_job("daily_auction_outcome_sync")
+    collector_health = get_collector_health()
     return {
         "scheduler_running": scheduler.running,
+        "architecture": "separated_collector_worker",
         "job_id": job.id if job else None,
-        "cron_expression": "0 9 * * 1 (매주 월요일 09:00)",
+        "cron_expression": "5 9 * * 1 (매주 월요일 09:05 · DB 기반 주간 리포트 발송)",
         "next_run_time": str(job.next_run_time) if job else None,
         "daily_large_apt_job": {
             "job_id": daily_job.id if daily_job else None,
-            "cron_expression": "10 9 * * * (매일 09:10 · 대법원 상태 동기화 + 500세대+ 아파트 알림)",
+            "cron_expression": "15 9 * * * (매일 09:15 · DB 기반 안전관심풀 & 500세대+ 알림)",
             "next_run_time": str(daily_job.next_run_time) if daily_job else None,
             "min_households": settings.LARGE_APT_MIN_HOUSEHOLDS,
         },
-        "daily_outcome_sync_job": {
-            "job_id": outcome_job.id if outcome_job else None,
-            "cron_expression": "30 17 * * * (매일 17:30 · 대법원 당일 개찰 낙찰/유찰/종료 자동 동기화)",
-            "next_run_time": str(outcome_job.next_run_time) if outcome_job else None,
-        },
+        "collector": collector_health,
+    }
+
+
+class CollectorTriggerRequest(BaseModel):
+    job_type: str
+    payload: Dict[str, Any] = {}
+    requested_by: str = "web"
+
+
+@app.get("/api/collector/status")
+async def get_collector_status_endpoint(
+    limit: int = Query(default=15, ge=1, le=100),
+) -> Dict[str, Any]:
+    """독립 수집기 워커 생존 상태, 대기/실행 중 트리거 큐, 작업별 최근 수집 이력을 반환합니다."""
+    return get_collector_status_summary(recent_limit=limit)
+
+
+@app.get("/api/jobs")
+async def list_collector_jobs_endpoint(
+    limit: int = Query(default=30, ge=1, le=200),
+    job_type: Optional[str] = Query(default=None),
+    status: Optional[str] = Query(default=None),
+) -> Dict[str, Any]:
+    jobs = list_collector_jobs(limit=limit, job_type=job_type, status=status)
+    return {
+        "ok": True,
+        "count": len(jobs),
+        "items": [j.model_dump() for j in jobs],
+    }
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_collector_job_endpoint(job_id: int) -> Dict[str, Any]:
+    job = get_collector_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"수집 작업(#{job_id})을 찾을 수 없습니다.")
+    return {"ok": True, "job": job.model_dump()}
+
+
+@app.post("/api/collector/trigger")
+async def trigger_collector_job_endpoint(payload: CollectorTriggerRequest) -> Dict[str, Any]:
+    allowed = {
+        JOB_TYPE_RESIDENTIAL_SYNC,
+        JOB_TYPE_COUNTRY_HOUSE_SYNC,
+        JOB_TYPE_STATUS_SYNC,
+        JOB_TYPE_FULL_REFRESH,
+    }
+    if payload.job_type not in allowed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"허용된 job_type: {sorted(allowed)}",
+        )
+    if payload.job_type == JOB_TYPE_RESIDENTIAL_SYNC:
+        job, created = trigger_residential_sync(
+            min_failed_count=int(payload.payload.get("min_failed_count", 1)),
+            requested_by=payload.requested_by,
+        )
+    elif payload.job_type == JOB_TYPE_COUNTRY_HOUSE_SYNC:
+        job, created = trigger_country_house_sync(
+            sido=payload.payload.get("sido"),
+            max_pages_per_sido=int(payload.payload.get("max_pages_per_sido", 25)),
+            enrich_limit=int(payload.payload.get("enrich_limit", 20)),
+            skip_list_fetch=bool(payload.payload.get("skip_list_fetch", False)),
+            requested_by=payload.requested_by,
+        )
+    elif payload.job_type == JOB_TYPE_STATUS_SYNC:
+        job, created = trigger_status_sync(
+            case_no=payload.payload.get("case_no"),
+            item_no=payload.payload.get("item_no"),
+            enable_network=bool(payload.payload.get("enable_network", True)),
+            requested_by=payload.requested_by,
+        )
+    else:
+        job, created = trigger_full_refresh(
+            enable_network=bool(payload.payload.get("enable_network", True)),
+            min_failed_count=int(payload.payload.get("min_failed_count", 1)),
+            requested_by=payload.requested_by,
+        )
+    return {
+        "ok": True,
+        "created": created,
+        "worker_alive": get_collector_health()["worker_alive"],
+        "job": job.model_dump(),
     }
 
 
@@ -786,19 +831,24 @@ async def sync_case_search_history_endpoint(
     payload: Optional[SearchHistorySyncRequest] = None,
 ) -> Dict[str, Any]:
     """
-    검색 히스토리에 등록된 전체 사건(또는 특정 사건번호)의 이후 경매 진행 현황(추가 유찰, 최저가 변경, 매각기일, 낙찰 결과)을
-    재수집·동기화하여 업데이트하고 최신 목록을 반환합니다.
+    검색 히스토리 최신 경매 상태 동기화를 수집기 워커(`collector_jobs`)에 트리거합니다.
     """
     ensure_seeded()
     req = payload or SearchHistorySyncRequest()
-    records = sync_searched_cases_auction_status(
+    job, created = trigger_status_sync(
         case_no=req.case_no,
         item_no=req.item_no,
         enable_network=req.enable_network,
+        requested_by="web",
     )
+    records = load_case_search_history()
     sold_cnt = sum(1 for r in records if r.winning_bid_price or r.current_status == "낙찰")
     return {
         "ok": True,
+        "queued": True,
+        "created": created,
+        "job_id": job.id,
+        "job_status": job.status,
         "synced_count": len(records),
         "sold_count": sold_cnt,
         "active_count": len(records) - sold_cnt,
@@ -838,13 +888,14 @@ async def update_searched_case_outcome_endpoint(
 
 @app.post("/api/scrape")
 async def trigger_scrape_and_analyze(send_telegram: bool = False) -> Dict[str, Any]:
-    props, history = run_scraping_and_analysis_pipeline()
-    save_pipeline_results(props, history)
-    all_synced = reverify_and_sync_all_stored_properties(enable_network=True)
-    searched_synced = sync_searched_cases_auction_status(enable_network=True)
-    watchlist_sync = screen_and_sync_watchlist_pool(all_synced)
+    """수집기 워커에 전체 데이터 최신화(full_refresh) 트리거를 등록하고 현재 DB 현황을 반환합니다."""
+    ensure_seeded()
+    job, created = trigger_full_refresh(enable_network=True, requested_by="web")
+    all_props = load_all_properties(attractive_only=False)
+    watchlist_sync = screen_and_sync_watchlist_pool(all_props)
     history = load_winning_history()
-    attractive = [p for p in all_synced if p.is_attractive]
+    searched = load_case_search_history()
+    attractive = [p for p in all_props if p.is_attractive]
 
     tg_result: Optional[Dict[str, Any]] = None
     watchlist_alert: Optional[Dict[str, Any]] = None
@@ -855,12 +906,16 @@ async def trigger_scrape_and_analyze(send_telegram: bool = False) -> Dict[str, A
 
     return {
         "ok": True,
-        "total_scraped": len(all_synced),
+        "queued": True,
+        "created": created,
+        "job_id": job.id,
+        "job_status": job.status,
+        "total_scraped": len(all_props),
         "attractive_count": len(attractive),
         "watchlist_safe_count": watchlist_sync["safe_count"],
         "watchlist_new_count": watchlist_sync["new_count"],
         "history_count": len(history),
-        "search_history_count": len(searched_synced),
+        "search_history_count": len(searched),
         "telegram": tg_result,
         "watchlist_alert": watchlist_alert,
     }
@@ -1179,17 +1234,8 @@ async def add_winning_bid_record(payload: NewWinningBidInput) -> Dict[str, Any]:
 
 
 # ==============================================================================
-# 서울·경기 전원주택/단독주택 경매 전용 API (텔레그램 자동전송 제외)
+# 서울·경기 전원주택/단독주택 경매 전용 API (텔레그램 자동전송 제외 · 수집은 collector 워커 전담)
 # ==============================================================================
-
-_country_house_sync_state: Dict[str, Any] = {
-    "running": False,
-    "started_at": None,
-    "finished_at": None,
-    "last_message": "대기 중",
-    "last_result": None,
-}
-_country_house_sync_lock = asyncio.Lock()
 
 
 class CountryHouseSyncRequest(BaseModel):
@@ -1232,52 +1278,6 @@ def _serialize_country_house(item: CountryHouseAuction) -> Dict[str, Any]:
         f"/api/country-houses/thumb/{item.thumbnail_file}" if item.thumbnail_file else None
     )
     return data
-
-
-async def _run_country_house_sync_background(req: CountryHouseSyncRequest) -> None:
-    from datetime import datetime as _dt, timezone as _tz
-
-    async with _country_house_sync_lock:
-        _country_house_sync_state["running"] = True
-        _country_house_sync_state["started_at"] = _dt.now(_tz.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-        _country_house_sync_state["finished_at"] = None
-        _country_house_sync_state["last_message"] = "법원경매 수집 파이프라인 시작..."
-        try:
-            def _on_progress(msg: str) -> None:
-                _country_house_sync_state["last_message"] = msg
-
-            res = await asyncio.to_thread(
-                run_country_house_sync_pipeline,
-                sido_filter=req.sido,
-                max_pages_per_sido=req.max_pages_per_sido,
-                enrich_limit=req.enrich_limit,
-                skip_list_fetch=req.skip_list_fetch,
-                progress_cb=_on_progress,
-            )
-            _country_house_sync_state["last_result"] = res
-            _country_house_sync_state["last_message"] = (
-                f"완료 · 총 {res.get('total_in_db', 0)}건 "
-                f"(신규 {res.get('upsert_stats', {}).get('inserted', 0)}, "
-                f"갱신 {res.get('upsert_stats', {}).get('updated', 0)}, "
-                f"상세보강 {res.get('enriched_count', 0)})"
-                if res.get("ok")
-                else f"중단: {res.get('warning', '오류')}"
-            )
-        except Exception as exc:
-            _country_house_sync_state["last_result"] = {"ok": False, "error": str(exc)}
-            _country_house_sync_state["last_message"] = f"오류: {exc}"
-        finally:
-            _country_house_sync_state["running"] = False
-            _country_house_sync_state["finished_at"] = _dt.now(_tz.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-
-
-async def _scheduled_country_house_silent_sync() -> None:
-    """매주 일요일 04:00 전원주택 경매 자동 갱신 (텔레그램 알림 미발송)."""
-    if _country_house_sync_state["running"]:
-        return
-    await _run_country_house_sync_background(
-        CountryHouseSyncRequest(sido=None, max_pages_per_sido=30, enrich_limit=30, skip_list_fetch=False)
-    )
 
 
 @app.get("/api/country-houses")
@@ -1340,33 +1340,39 @@ async def get_country_houses_endpoint(
             "서울": sorted(sigungu_by_sido["서울"]),
             "경기": sorted(sigungu_by_sido["경기"]),
         },
-        "sync_state": _country_house_sync_state,
+        "sync_state": get_country_house_sync_state(),
         "items": [_serialize_country_house(x) for x in filtered],
     }
 
 
 @app.get("/api/country-houses/sync-status")
 async def get_country_house_sync_status() -> Dict[str, Any]:
-    return {"ok": True, "sync_state": _country_house_sync_state, "total_count": count_country_houses()}
+    return {
+        "ok": True,
+        "sync_state": get_country_house_sync_state(),
+        "total_count": count_country_houses(),
+    }
 
 
 @app.post("/api/country-houses/sync")
-async def trigger_country_house_sync(
+async def trigger_country_house_sync_endpoint(
     payload: Optional[CountryHouseSyncRequest] = None,
 ) -> Dict[str, Any]:
-    """서울·경기 전원주택 경매 수집 파이프라인을 백그라운드로 실행합니다 (텔레그램 미발송)."""
-    if _country_house_sync_state["running"]:
-        return {
-            "ok": True,
-            "already_running": True,
-            "sync_state": _country_house_sync_state,
-        }
+    """서울·경기 전원주택 경매 수집을 수집기 워커(`collector_jobs`)에 트리거합니다."""
     req = payload or CountryHouseSyncRequest()
-    asyncio.create_task(_run_country_house_sync_background(req))
+    job, created = trigger_country_house_sync(
+        sido=req.sido,
+        max_pages_per_sido=req.max_pages_per_sido,
+        enrich_limit=req.enrich_limit,
+        skip_list_fetch=req.skip_list_fetch,
+        requested_by="web",
+    )
     return {
         "ok": True,
-        "started": True,
-        "sync_state": _country_house_sync_state,
+        "started": created,
+        "already_running": not created,
+        "job_id": job.id,
+        "sync_state": get_country_house_sync_state(),
     }
 
 
@@ -1420,16 +1426,34 @@ async def enrich_single_country_house(
     case_no: str,
     item_no: int = Query(default=1, ge=1),
 ) -> Dict[str, Any]:
-    """단일 전원주택 물건의 법원경매 상세정보(연식·사진·주위환경·권리)를 즉시 보강합니다."""
+    """단일 전원주택 물건의 법원경매 상세정보 보강을 수집기 워커에 트리거합니다."""
     existing = get_country_house(court_code, case_no, item_no)
     if not existing:
         raise HTTPException(status_code=404, detail="해당 전원주택 물건을 찾을 수 없습니다.")
-    updated, ok = await asyncio.to_thread(enrich_country_house_detail, existing, None, True)
-    if ok:
-        upsert_country_houses_bulk([updated])
-        saved = get_country_house(court_code, case_no, item_no) or updated
-        return {"ok": True, "item": _serialize_country_house(saved)}
-    raise HTTPException(status_code=502, detail="법원경매 상세정보 조회에 실패했습니다. 잠시 후 다시 시도해주세요.")
+    job, _ = await asyncio.to_thread(
+        trigger_country_house_enrich,
+        court_code=court_code,
+        case_no=case_no,
+        item_no=item_no,
+        requested_by="web",
+        wait_for_completion=True,
+    )
+    if job.status != JOB_STATUS_DONE and not get_collector_health()["worker_alive"]:
+        try:
+            job = await asyncio.to_thread(execute_job_inline_if_worker_offline, job)
+        except Exception:
+            raise HTTPException(status_code=502, detail="법원경매 상세정보 조회에 실패했습니다. 잠시 후 다시 시도해주세요.")
+
+    saved = get_country_house(court_code, case_no, item_no) or existing
+    if job.status == JOB_STATUS_DONE:
+        return {"ok": True, "job_id": job.id, "item": _serialize_country_house(saved)}
+    return {
+        "ok": True,
+        "queued": True,
+        "job_id": job.id,
+        "job_status": job.status,
+        "item": _serialize_country_house(saved),
+    }
 
 
 @app.post("/api/country-houses/geocode-cache")
@@ -1610,78 +1634,46 @@ async def get_all_map_properties(
 
 @app.post("/api/map/sync-status")
 async def sync_map_auction_statuses() -> Dict[str, Any]:
-    """대법원 법원경매정보 공식 API로 전체 매물의 낙찰·종료·유찰·차기 매각기일 상태를 즉시 동기화합니다."""
-    records = await asyncio.to_thread(sync_searched_cases_auction_status, None, None, True)
-    await asyncio.to_thread(screen_and_sync_watchlist_pool)
+    """대법원 공식 경매 상태 동기화를 수집기 워커(`collector_jobs`)에 트리거합니다."""
+    job, created = trigger_status_sync(enable_network=True, requested_by="web")
     return {
         "ok": True,
-        "synced_count": len(records),
-        "message": "대법원 공식 경매 상태 동기화 완료 (낙찰·종료·기일경과 자동 제외 반영)",
+        "queued": True,
+        "created": created,
+        "job_id": job.id,
+        "job_status": job.status,
+        "message": (
+            f"수집기 워커에 대법원 상태 동기화를 요청했습니다 (Job #{job.id})"
+            if created
+            else f"대법원 상태 동기화가 이미 진행 중입니다 (Job #{job.id})"
+        ),
     }
-
-
-_live_auction_sync_state: Dict[str, Any] = {
-    "running": False,
-    "started_at": None,
-    "finished_at": None,
-    "last_message": "대기 중",
-    "last_result": None,
-}
-_live_auction_sync_lock = asyncio.Lock()
 
 
 class LiveAuctionSyncRequest(BaseModel):
     min_failed_count: int = 1
 
 
-async def _run_live_auction_sync_background(min_failed_count: int = 1) -> None:
-    from datetime import datetime as _dt, timezone as _tz
-    from app.scrapers.live_auction_collector import collect_live_residential_auctions
-
-    if _live_auction_sync_lock.locked():
-        return
-    async with _live_auction_sync_lock:
-        _live_auction_sync_state["running"] = True
-        _live_auction_sync_state["started_at"] = _dt.now(_tz.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-        _live_auction_sync_state["finished_at"] = None
-        _live_auction_sync_state["last_message"] = "대법원 서울·경기 주거용 경매 목록 수집 시작..."
-
-        def _cb(msg: str) -> None:
-            _live_auction_sync_state["last_message"] = msg
-
-        try:
-            res = await asyncio.to_thread(
-                collect_live_residential_auctions,
-                min_failed_count=min_failed_count,
-                progress_cb=_cb,
-            )
-            _live_auction_sync_state["last_result"] = res
-            _live_auction_sync_state["last_message"] = (
-                f"수집 완료: 신규 {res.get('inserted_new', 0)}건 · 갱신 {res.get('updated_existing', 0)}건 · "
-                f"지분매각 원천제외 {res.get('excluded_share_sale', 0)}건"
-            )
-        except Exception as exc:
-            _live_auction_sync_state["last_result"] = {"ok": False, "error": str(exc)}
-            _live_auction_sync_state["last_message"] = f"수집 오류: {exc}"
-        finally:
-            _live_auction_sync_state["running"] = False
-            _live_auction_sync_state["finished_at"] = _dt.now(_tz.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-
-
 @app.post("/api/auctions/sync-live")
 async def trigger_live_auction_sync(
     req: LiveAuctionSyncRequest = LiveAuctionSyncRequest(),
 ) -> Dict[str, Any]:
-    """서울·경기 진행중 주거용 경매(아파트·주상복합·오피스텔·빌라) 실시간 대법원 수집을 백그라운드 실행합니다."""
-    if _live_auction_sync_state["running"]:
-        return {"ok": True, "already_running": True, "sync_state": _live_auction_sync_state}
-    asyncio.create_task(_run_live_auction_sync_background(min_failed_count=max(0, req.min_failed_count)))
-    return {"ok": True, "already_running": False, "sync_state": _live_auction_sync_state}
+    """서울·경기 진행중 주거용 경매 실시간 수집을 수집기 워커(`collector_jobs`)에 트리거합니다."""
+    job, created = trigger_residential_sync(
+        min_failed_count=max(0, req.min_failed_count),
+        requested_by="web",
+    )
+    return {
+        "ok": True,
+        "already_running": not created,
+        "job_id": job.id,
+        "sync_state": get_residential_sync_state(),
+    }
 
 
 @app.get("/api/auctions/sync-live/status")
 async def get_live_auction_sync_status() -> Dict[str, Any]:
-    return {"ok": True, "sync_state": _live_auction_sync_state}
+    return {"ok": True, "sync_state": get_residential_sync_state()}
 
 
 @app.get("/api/curated/properties")

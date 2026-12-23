@@ -11,7 +11,12 @@ from app.models import (
     ScreeningResult,
     WatchlistPoolItem,
 )
-from app.scrapers.parsers import CourtAuctionParser, normalize_case_no, resolve_court_code
+from shared.auction_utils import (
+    analyze_share_sale,
+    detect_share_auction,
+    normalize_case_no,
+    resolve_court_code,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -206,7 +211,7 @@ class SafePropertyScreener:
             )
             if part
         )
-        share_info = CourtAuctionParser.analyze_share_sale(
+        share_info = analyze_share_sale(
             text=full_share_text,
             address=data["address"],
             property_type=data["property_type"],
@@ -691,9 +696,7 @@ class SafePropertyScreener:
                 )
 
         # 3-3. 지분매각(공유지분 경매) 다층 감지 차단 (대지지분 오탐 방지 + 시세 괴리·서울 저감정가 감지 포함)
-        from app.scrapers.parsers import CourtAuctionParser
-
-        detected_share, detected_share_note = CourtAuctionParser.detect_share_auction(
+        detected_share, detected_share_note = detect_share_auction(
             text=full_rights_text,
             address=data["address"],
             property_type=data["property_type"],
