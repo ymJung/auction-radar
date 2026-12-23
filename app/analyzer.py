@@ -640,7 +640,7 @@ def evaluate_and_recommend(
     2. 6대 부동산 사이트(디스코, 국토부실거래, 아실, 부동산플래닛, 공시가격알리미 126%, 네이버부동산) 교차 가치 산정
     3. 과거 유사 물건 낙찰 추적 데이터를 기반으로 입찰가 3단계(보수/적정/공격) 및 낙찰 확률 추천
     """
-    from app.scrapers.parsers import CourtAuctionParser
+    from shared.auction_utils import analyze_share_sale
 
     rejection_reasons: List[str] = []
 
@@ -659,7 +659,7 @@ def evaluate_and_recommend(
         prop.original_exclusive_area_m2 = prop.exclusive_area_m2
 
     # 조건 0 (Hard Filter): 지분매각(공유지분 경매) 원천 제외 — 점수 계산·추천 리스트·126% 시뮬레이션 즉시 차단
-    share_info = CourtAuctionParser.analyze_share_sale(
+    share_info = analyze_share_sale(
         text=" ".join(
             [
                 prop.base_right_info or "",

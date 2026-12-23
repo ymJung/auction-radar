@@ -1,238 +1,31 @@
-from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, Generator, List, Optional, Tuple
-import pymysql
-from pymysql.cursors import DictCursor
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.analyzer import (
     enrich_winning_history_with_simulations,
     evaluate_and_recommend,
     validate_property_sanity,
 )
-from app.config import settings
-from app.models import (
-    AuctionProperty,
-    CaseSearchHistoryRecord,
-    CountryHouseAuction,
-    WatchlistPoolItem,
-    WinningBidRecord,
-    compute_country_house_age_info,
-)
-from app.scrapers.parsers import (
-    CourtAuctionParser,
+from shared.auction_utils import (
     clean_scraped_address,
+    infer_last_failed_date,
     normalize_case_no,
     parse_case_no_and_item_no,
     resolve_court_code,
     resolve_lawd_cd,
+    validate_appraisal_and_min_bid,
 )
-from app.scrapers.pipeline import (
-    KNOWN_CASE_OUTCOME_UPDATES,
-    infer_last_failed_date,
-    parse_auction_outcome_from_snippets,
-    run_scraping_and_analysis_pipeline,
+from shared.config import settings
+from shared.db import _INITIALIZED_DB_KEYS, get_connection, init_db
+from shared.models import (
+    AuctionProperty,
+    CaseSearchHistoryRecord,
+    CountryHouseAuction,
+    JOB_STATUS_DONE,
+    WatchlistPoolItem,
+    WinningBidRecord,
+    compute_country_house_age_info,
 )
-
-
-@contextmanager
-def get_connection() -> Generator[pymysql.connections.Connection, None, None]:
-    conn = pymysql.connect(
-        host=settings.MYSQL_HOST,
-        port=settings.MYSQL_PORT,
-        user=settings.MYSQL_USER,
-        password=settings.MYSQL_PASSWORD,
-        database=settings.MYSQL_DATABASE,
-        charset="utf8mb4",
-        cursorclass=DictCursor,
-        autocommit=False,
-    )
-    try:
-        yield conn
-    finally:
-        conn.close()
-
-
-_INITIALIZED_DB_KEYS: set[tuple[str, int, str]] = set()
-
-
-def init_db(force: bool = False) -> None:
-    db_key = (settings.MYSQL_HOST, int(settings.MYSQL_PORT), settings.MYSQL_DATABASE)
-    if not force and db_key in _INITIALIZED_DB_KEYS:
-        return
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS auction_properties (
-                    court_code VARCHAR(16) NOT NULL DEFAULT '000210',
-                    case_no VARCHAR(64) NOT NULL,
-                    item_no INT NOT NULL DEFAULT 1,
-                    property_type VARCHAR(64) NOT NULL,
-                    is_attractive TINYINT(1) NOT NULL,
-                    attractiveness_score INT NOT NULL,
-                    payload_json LONGTEXT NOT NULL,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-                    PRIMARY KEY (court_code, case_no, item_no),
-                    INDEX idx_case_item (case_no, item_no)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-                """
-            )
-            # 기존 테이블이 단일 키(case_no) 스키마인 경우 복합 고유키 (court_code, case_no, item_no)로 자동 마이그레이션
-            cur.execute("SHOW COLUMNS FROM auction_properties")
-            cols = {row["Field"] for row in cur.fetchall()}
-            if "court_code" not in cols:
-                cur.execute(
-                    "ALTER TABLE auction_properties ADD COLUMN court_code VARCHAR(16) NOT NULL DEFAULT '000210' FIRST"
-                )
-            if "item_no" not in cols:
-                cur.execute(
-                    "ALTER TABLE auction_properties ADD COLUMN item_no INT NOT NULL DEFAULT 1 AFTER case_no"
-                )
-            if "lat" not in cols:
-                cur.execute(
-                    "ALTER TABLE auction_properties ADD COLUMN lat DOUBLE NULL AFTER attractiveness_score"
-                )
-            if "lng" not in cols:
-                cur.execute(
-                    "ALTER TABLE auction_properties ADD COLUMN lng DOUBLE NULL AFTER lat"
-                )
-            cur.execute("SHOW INDEX FROM auction_properties WHERE Key_name = 'PRIMARY'")
-            pk_cols = [row["Column_name"] for row in cur.fetchall()]
-            if pk_cols != ["court_code", "case_no", "item_no"]:
-                cur.execute(
-                    "ALTER TABLE auction_properties DROP PRIMARY KEY, ADD PRIMARY KEY (court_code, case_no, item_no)"
-                )
-
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS winning_bid_history (
-                    court_code VARCHAR(16) NOT NULL DEFAULT '000210',
-                    case_no VARCHAR(64) NOT NULL,
-                    item_no INT NOT NULL DEFAULT 1,
-                    property_type VARCHAR(64) NOT NULL,
-                    sold_date VARCHAR(32) NOT NULL,
-                    winning_bid_price BIGINT NOT NULL,
-                    winning_bid_ratio_appraisal DOUBLE NOT NULL,
-                    winning_bid_ratio_market DOUBLE NOT NULL,
-                    payload_json LONGTEXT NOT NULL,
-                    PRIMARY KEY (court_code, case_no, item_no)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-                """
-            )
-            cur.execute("SHOW COLUMNS FROM winning_bid_history")
-            h_cols = {row["Field"] for row in cur.fetchall()}
-            if "court_code" not in h_cols:
-                cur.execute(
-                    "ALTER TABLE winning_bid_history ADD COLUMN court_code VARCHAR(16) NOT NULL DEFAULT '000210' FIRST"
-                )
-            if "item_no" not in h_cols:
-                cur.execute(
-                    "ALTER TABLE winning_bid_history ADD COLUMN item_no INT NOT NULL DEFAULT 1 AFTER case_no"
-                )
-            cur.execute("SHOW INDEX FROM winning_bid_history WHERE Key_name = 'PRIMARY'")
-            h_pk_cols = [row["Column_name"] for row in cur.fetchall()]
-            if h_pk_cols != ["court_code", "case_no", "item_no"]:
-                cur.execute(
-                    "ALTER TABLE winning_bid_history DROP PRIMARY KEY, ADD PRIMARY KEY (court_code, case_no, item_no)"
-                )
-
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS case_search_history (
-                    court_code VARCHAR(16) NOT NULL DEFAULT '000210',
-                    case_no VARCHAR(64) NOT NULL,
-                    item_no INT NOT NULL DEFAULT 1,
-                    current_status VARCHAR(64) NOT NULL DEFAULT '진행중',
-                    search_count INT NOT NULL DEFAULT 1,
-                    winning_bid_price BIGINT NULL,
-                    last_searched_at VARCHAR(32) NOT NULL,
-                    last_status_synced_at VARCHAR(32) NOT NULL,
-                    payload_json LONGTEXT NOT NULL,
-                    PRIMARY KEY (court_code, case_no, item_no),
-                    INDEX idx_search_last (last_searched_at)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-                """
-            )
-
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS watchlist_pool (
-                    case_no VARCHAR(64) NOT NULL,
-                    item_no INT NOT NULL DEFAULT 1,
-                    court_code VARCHAR(16) NOT NULL DEFAULT '000210',
-                    court_name VARCHAR(64) NOT NULL DEFAULT '',
-                    complex_name VARCHAR(128) NOT NULL DEFAULT '',
-                    address VARCHAR(255) NOT NULL DEFAULT '',
-                    property_type VARCHAR(64) NOT NULL DEFAULT '아파트',
-                    exclusive_area_m2 DOUBLE NOT NULL DEFAULT 0.0,
-                    appraisal_price BIGINT NOT NULL DEFAULT 0,
-                    min_bid_price BIGINT NOT NULL DEFAULT 0,
-                    failed_count INT NOT NULL DEFAULT 0,
-                    auction_date VARCHAR(32) NOT NULL DEFAULT '',
-                    auction_status VARCHAR(64) NOT NULL DEFAULT '진행중',
-                    status VARCHAR(32) NOT NULL DEFAULT 'NEW',
-                    safety_score INT NOT NULL DEFAULT 0,
-                    summary_tags_json TEXT NOT NULL,
-                    payload_json LONGTEXT NOT NULL,
-                    created_at VARCHAR(32) NOT NULL DEFAULT '',
-                    updated_at VARCHAR(32) NOT NULL DEFAULT '',
-                    PRIMARY KEY (case_no, item_no),
-                    INDEX idx_watchlist_status (status),
-                    INDEX idx_watchlist_auction_date (auction_date)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-                """
-            )
-
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS large_apt_alert_log (
-                    case_no VARCHAR(64) NOT NULL,
-                    item_no INT NOT NULL DEFAULT 1,
-                    household_count INT NOT NULL DEFAULT 0,
-                    last_notified_failed_count INT NOT NULL DEFAULT 0,
-                    last_notified_min_bid BIGINT NOT NULL DEFAULT 0,
-                    last_notified_at VARCHAR(32) NOT NULL DEFAULT '',
-                    PRIMARY KEY (case_no, item_no),
-                    INDEX idx_large_apt_notified_at (last_notified_at)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-                """
-            )
-
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS country_house_auctions (
-                    court_code VARCHAR(16) NOT NULL,
-                    case_no VARCHAR(64) NOT NULL,
-                    item_no INT NOT NULL DEFAULT 1,
-                    sido VARCHAR(32) NOT NULL DEFAULT '',
-                    sigungu VARCHAR(64) NOT NULL DEFAULT '',
-                    house_category VARCHAR(32) NOT NULL DEFAULT '단독주택',
-                    status VARCHAR(32) NOT NULL DEFAULT '진행중',
-                    min_bid_price BIGINT NOT NULL DEFAULT 0,
-                    appraisal_price BIGINT NOT NULL DEFAULT 0,
-                    failed_count INT NOT NULL DEFAULT 0,
-                    auction_date VARCHAR(32) NOT NULL DEFAULT '',
-                    building_area_m2 DOUBLE NOT NULL DEFAULT 0.0,
-                    land_area_m2 DOUBLE NOT NULL DEFAULT 0.0,
-                    built_year INT NULL,
-                    is_share_auction TINYINT(1) NOT NULL DEFAULT 0,
-                    detail_fetched TINYINT(1) NOT NULL DEFAULT 0,
-                    lat DOUBLE NULL,
-                    lng DOUBLE NULL,
-                    payload_json LONGTEXT NOT NULL,
-                    created_at VARCHAR(32) NOT NULL DEFAULT '',
-                    updated_at VARCHAR(32) NOT NULL DEFAULT '',
-                    PRIMARY KEY (court_code, case_no, item_no),
-                    INDEX idx_ch_region (sido, sigungu),
-                    INDEX idx_ch_category (house_category),
-                    INDEX idx_ch_auction_date (auction_date),
-                    INDEX idx_ch_built_year (built_year),
-                    INDEX idx_ch_min_bid (min_bid_price)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-                """
-            )
-        conn.commit()
-    _INITIALIZED_DB_KEYS.add(db_key)
 
 
 def save_pipeline_results(
@@ -413,11 +206,16 @@ def get_or_analyze_property_by_case_no(
     search_source: str = "web",
 ) -> AuctionProperty:
     """
-    사건번호(예: '2025타경 2768', '2025타경2577 (물건번호 2)')로 DB를 먼저 조회하고, 없거나 force_reanalyze/overrides가 지정되면
-    실시간 분석 파이프라인(analyze_case_on_demand)으로 권리관계·6대 사이트 교차시세·매력도·적정 경매가를
-    산출한 뒤 DB 및 사건번호 검색 히스토리에 저장하고 반환합니다.
+    사건번호로 DB를 먼저 조회합니다.
+    - DB에 존재하고 강제 재수집/수동 override가 없으면 즉시 최신 낙찰 이력 기준으로 재평가해 반환합니다.
+    - DB에 없거나 강제 재수집/override가 요청되면 `collector_jobs` 트리거 큐를 통해 수집기 워커에 요청하고
+      완료 후 DB에서 최신 매물을 읽어 반환합니다 (워커 오프라인 환경에서는 단건 인라인 폴백 지원).
     """
-    from app.scrapers.pipeline import analyze_case_on_demand
+    from app.services.collector_trigger import (
+        execute_job_inline_if_worker_offline,
+        trigger_case_enrich,
+    )
+    from shared.jobs_store import get_collector_health
 
     overrides = overrides or {}
     norm_case, explicit_item_no = parse_case_no_and_item_no(raw_case_input)
@@ -428,78 +226,41 @@ def get_or_analyze_property_by_case_no(
         any(k != "item_no" and v is not None and v != "" for k, v in overrides.items())
     )
 
-    if not force_reanalyze and not has_non_item_overrides:
-        existing = load_property_by_case_no(norm_case, item_no=explicit_item_no)
-        if existing and existing.recommendation:
-            passed_sanity, _ = validate_property_sanity(existing, raise_on_failure=False)
-            exp_lawd, _, _ = resolve_lawd_cd(existing.address)
-            lawd_matches = exp_lawd == "11000" or existing.molit.lawd_cd == exp_lawd
-            if passed_sanity and lawd_matches:
-                from app.scrapers.parsers import AsilScraper, BdsPlanetScraper, NaverLandScraper
+    existing = load_property_by_case_no(norm_case, item_no=explicit_item_no)
+    if not force_reanalyze and not has_non_item_overrides and existing and existing.recommendation:
+        passed_sanity, _ = validate_property_sanity(existing, raise_on_failure=False)
+        exp_lawd, _, _ = resolve_lawd_cd(existing.address)
+        lawd_matches = exp_lawd == "11000" or existing.molit.lawd_cd == exp_lawd
+        if passed_sanity and lawd_matches:
+            prev_opt_bid = existing.recommendation.optimal_bid
+            history = load_winning_history()
+            existing = evaluate_and_recommend(existing, history)
+            if existing.recommendation and existing.recommendation.optimal_bid != prev_opt_bid:
+                upsert_property(existing)
+            record_case_search_history(existing, source=search_source)
+            return existing
 
-                v_type, v_src = NaverLandScraper.verify_property_type(
-                    address=existing.address,
-                    initial_type=existing.property_type,
-                    complex_name=existing.naver_land.complex_or_area_name,
-                    exclusive_area_m2=existing.exclusive_area_m2,
-                    enable_network=False,
-                )
-                v_app_date, v_floors = BdsPlanetScraper.verify_building_approval_and_floors(
-                    address=existing.address,
-                    fallback_approval_date=existing.bdsplanet.approval_date,
-                    fallback_floors=existing.bdsplanet.total_floors,
-                    enable_network=False,
-                )
-                v_households = BdsPlanetScraper.verify_household_count(
-                    address=existing.address,
-                    complex_name=existing.naver_land.complex_or_area_name,
-                    asil_text=existing.asil.asil_case_summary,
-                    fallback_households=existing.bdsplanet.household_count,
-                    enable_network=False,
-                )
-                new_bds = BdsPlanetScraper.compute_building_age(
-                    approval_date=v_app_date,
-                    total_floors=v_floors,
-                    household_count=v_households,
-                )
-                sanitized_asil = AsilScraper.verify_and_sanitize_asil_data(
-                    asil=existing.asil.model_copy(deep=True),
-                    address=existing.address,
-                    property_type=v_type,
-                    building_age_years=new_bds.building_age_years,
-                    built_year=new_bds.built_year,
-                )
-                prev_opt_bid = existing.recommendation.optimal_bid
-                prev_redev = existing.asil.is_redev_zone
-                prev_rationale = list(existing.recommendation.rationale)
-                prev_app_date = existing.bdsplanet.approval_date
-                prev_households = existing.bdsplanet.household_count
+    # 수집기 워커에 DB 트리거(case_enrich) 등록
+    job, _ = trigger_case_enrich(
+        raw_case_input=raw_case_input,
+        overrides=overrides,
+        force_reanalyze=force_reanalyze,
+        search_source=search_source,
+    )
+    if job.status != JOB_STATUS_DONE:
+        health = get_collector_health()
+        if not health["worker_alive"]:
+            job = execute_job_inline_if_worker_offline(job)
 
-                existing.property_type = v_type
-                existing.naver_land.verified_property_type = v_type
-                existing.naver_land.verification_source = v_src
-                existing.bdsplanet = new_bds
-                existing.asil = sanitized_asil
-                history = load_winning_history()
-                existing = evaluate_and_recommend(existing, history)
-
-                if (
-                    existing.recommendation.optimal_bid != prev_opt_bid
-                    or existing.asil.is_redev_zone != prev_redev
-                    or existing.recommendation.rationale != prev_rationale
-                    or v_app_date != prev_app_date
-                    or v_households != prev_households
-                ):
-                    upsert_property(existing)
-                record_case_search_history(existing, source=search_source)
-                return existing
-
-
-    history = load_winning_history()
-    analyzed = analyze_case_on_demand(raw_case_input, history, overrides=overrides)
-    saved_prop = upsert_property(analyzed)
-    record_case_search_history(saved_prop, source=search_source)
-    return saved_prop
+    loaded = load_property_by_case_no(norm_case, item_no=explicit_item_no)
+    if loaded:
+        return loaded
+    if existing:
+        record_case_search_history(existing, source=search_source)
+        return existing
+    raise RuntimeError(
+        f"사건({norm_case}) 수집 작업(job_id={job.id}, status={job.status})이 아직 완료되지 않았습니다."
+    )
 
 
 def load_winning_history() -> List[WinningBidRecord]:
@@ -515,8 +276,6 @@ def load_winning_history() -> List[WinningBidRecord]:
 
 
 def load_winning_record_by_case_no(case_no: str) -> Optional[WinningBidRecord]:
-    from app.scrapers.parsers import normalize_case_no
-
     norm_case = normalize_case_no(case_no)
     history = load_winning_history()
     for h in history:
@@ -562,273 +321,10 @@ def delete_property_by_pk(court_code: str, case_no: str, item_no: int) -> None:
 
 
 def reverify_and_sync_all_stored_properties(enable_network: bool = False) -> List[AuctionProperty]:
-    """
-    DB에 이미 수집·저장되어 있는 모든 경매 매물에 대해:
-    1) 구버전 스키마 마이그레이션 과정에서 발생한 중복/오염 복합키(court_code='000210' 잔재 등) 정리,
-    2) 과거 파서 버그로 오염된 레코드(감정가/최저가 오매핑, 타 법원 동명 사건 혼입, 법정동코드 11680 하드코딩, 층수 25층 하드코딩) 재분석·복구,
-    3) 물건종류(아파트 vs 오피스텔 vs 다세대), 준공연도(사용승인일)·총층수, 법정동코드(LAWD_CD),
-       이상치 검증(Sanity Check) 및 실전 취득세/LTV/전세상한 기준을 일괄 재검증하여 DB에 즉시 반영합니다.
-    """
-    from app.analyzer import (
-        calculate_acquisition_tax_and_eviction,
-        detect_abnormal_discount_and_resale_risk,
-    )
-    from app.scrapers.parsers import AsilScraper, BdsPlanetScraper, CourtAuctionParser, NaverLandScraper
-    from app.scrapers.pipeline import KNOWN_SHARE_AUCTION_CASES, analyze_case_on_demand
+    """Compatibility wrapper — canonical implementation moved to `collector.jobs.status_sync`."""
+    from collector.jobs.status_sync import reverify_and_sync_all_stored_properties as _collector_reverify
 
-    init_db()
-
-    # 1단계: DB 테이블의 court_code 컬럼과 payload_json 내부 법원명/법원코드가 불일치하는 구버전 중복 행 정리
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT court_code, case_no, item_no, payload_json FROM auction_properties")
-            raw_rows = cur.fetchall()
-            for r in raw_rows:
-                db_cc = r["court_code"]
-                c_no = r["case_no"]
-                i_no = int(r["item_no"])
-                prop_obj = AuctionProperty.model_validate_json(r["payload_json"])
-                expected_cc = resolve_court_code(prop_obj.court_name)
-                # 2025타경72296 구버전 가짜 fallback 레코드(송파 거여동 000210, 성남 정자동 000251) 삭제
-                if c_no == "2025타경72296" and db_cc in ("000210", "000251") and "남양주" not in prop_obj.address:
-                    cur.execute(
-                        "DELETE FROM auction_properties WHERE court_code = %s AND case_no = %s AND item_no = %s",
-                        (db_cc, c_no, i_no),
-                    )
-                    continue
-                if db_cc != expected_cc:
-                    cur.execute(
-                        "DELETE FROM auction_properties WHERE court_code = %s AND case_no = %s AND item_no = %s",
-                        (db_cc, c_no, i_no),
-                    )
-                    prop_obj.court_code = expected_cc
-                    cur.execute(
-                        """
-                        INSERT INTO auction_properties (
-                            court_code, case_no, item_no, property_type, is_attractive, attractiveness_score, payload_json
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s)
-                        ON DUPLICATE KEY UPDATE
-                            property_type = VALUES(property_type),
-                            is_attractive = VALUES(is_attractive),
-                            attractiveness_score = VALUES(attractiveness_score),
-                            payload_json = VALUES(payload_json),
-                            updated_at = CURRENT_TIMESTAMP
-                        """,
-                        (
-                            prop_obj.court_code,
-                            prop_obj.case_no,
-                            prop_obj.item_no,
-                            prop_obj.property_type,
-                            1 if prop_obj.is_attractive else 0,
-                            prop_obj.attractiveness_score,
-                            prop_obj.model_dump_json(),
-                        ),
-                    )
-
-            cur.execute("SELECT court_code, case_no, item_no, payload_json FROM winning_bid_history")
-            hist_rows = cur.fetchall()
-            for hr in hist_rows:
-                db_cc = hr["court_code"]
-                c_no = hr["case_no"]
-                i_no = int(hr["item_no"])
-                h_obj = WinningBidRecord.model_validate_json(hr["payload_json"])
-                expected_cc = resolve_court_code(h_obj.court_name)
-                if db_cc != expected_cc:
-                    cur.execute(
-                        "DELETE FROM winning_bid_history WHERE court_code = %s AND case_no = %s AND item_no = %s",
-                        (db_cc, c_no, i_no),
-                    )
-                    h_obj.court_code = expected_cc
-                    cur.execute(
-                        """
-                        INSERT INTO winning_bid_history (
-                            court_code, case_no, item_no, property_type, sold_date, winning_bid_price,
-                            winning_bid_ratio_appraisal, winning_bid_ratio_market, payload_json
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        ON DUPLICATE KEY UPDATE
-                            sold_date = VALUES(sold_date),
-                            winning_bid_price = VALUES(winning_bid_price),
-                            winning_bid_ratio_appraisal = VALUES(winning_bid_ratio_appraisal),
-                            winning_bid_ratio_market = VALUES(winning_bid_ratio_market),
-                            payload_json = VALUES(payload_json)
-                        """,
-                        (
-                            h_obj.court_code,
-                            h_obj.case_no,
-                            h_obj.item_no,
-                            h_obj.property_type,
-                            h_obj.sold_date,
-                            h_obj.winning_bid_price,
-                            h_obj.winning_bid_ratio_appraisal,
-                            h_obj.winning_bid_ratio_market,
-                            h_obj.model_dump_json(),
-                        ),
-                    )
-        conn.commit()
-
-    props = load_all_properties(attractive_only=False)
-    history = load_winning_history()
-    updated_any = False
-
-    for idx, p in enumerate(props):
-        old_pk = (p.court_code, p.case_no, p.item_no)
-        cleaned_addr = clean_scraped_address(p.address)
-        exp_lawd, exp_bjdong, exp_dong = resolve_lawd_cd(cleaned_addr, fallback_dong=p.molit.dong_name)
-        passed_sanity, _ = validate_property_sanity(p, raise_on_failure=False)
-
-        # 대법원 공식 API(live_auction_collector)로 수집된 최신 정상 데이터는 구버전 파서 오염 복구 대상에서 제외
-        is_official_live_row = (
-            "대법원 공식" in (p.asil.asil_case_summary or "")
-            or "대법원 공식" in (p.naver_land.verification_source or "")
-        )
-
-        # 과거 파서 오류로 감정가/최저가/법원명이 오염된 기존 실행 사건 판별
-        is_legacy_corrupted = (
-            not is_official_live_row
-            and (
-                not passed_sanity
-                or p.court_name in ("지방법원", "법원")
-                or ("평택지원" in p.court_name and not any(k in cleaned_addr for k in ("평택", "안성")))
-                or ("포항지원" in p.court_name and "포항" not in cleaned_addr)
-                or (p.case_no == "2025타경2577" and p.item_no == 2 and p.appraisal_price != 1_180_000_000)
-                or (p.case_no == "2025타경72296" and p.appraisal_price != 400_000_000)
-                or (p.case_no == "2025타경3495" and p.appraisal_price < 300_000_000)
-                or (p.case_no == "2025타경2428" and p.appraisal_price < 1_000_000_000)
-                or (p.case_no == "2026타경100205" and p.failed_count < 2)
-            )
-        )
-
-        if is_legacy_corrupted and enable_network:
-            reanalyzed = analyze_case_on_demand(
-                f"{p.case_no} (물건번호 {p.item_no})" if p.item_no > 1 else p.case_no,
-                history,
-            )
-            new_pk = (reanalyzed.court_code, reanalyzed.case_no, reanalyzed.item_no)
-            if new_pk != old_pk:
-                delete_property_by_pk(*old_pk)
-            upsert_property(reanalyzed)
-            props[idx] = reanalyzed
-            updated_any = True
-            continue
-
-        expected_cc = resolve_court_code(p.court_name)
-        v_type, v_src = NaverLandScraper.verify_property_type(
-            address=cleaned_addr,
-            initial_type=p.property_type,
-            complex_name=p.naver_land.complex_or_area_name,
-            exclusive_area_m2=p.exclusive_area_m2,
-            enable_network=enable_network,
-        )
-        v_app_date, v_floors = BdsPlanetScraper.verify_building_approval_and_floors(
-            address=cleaned_addr,
-            fallback_approval_date=p.bdsplanet.approval_date,
-            fallback_floors=p.bdsplanet.total_floors,
-            enable_network=enable_network,
-        )
-        v_households = BdsPlanetScraper.verify_household_count(
-            address=cleaned_addr,
-            complex_name=p.naver_land.complex_or_area_name,
-            asil_text=p.asil.asil_case_summary,
-            fallback_households=p.bdsplanet.household_count,
-            enable_network=enable_network,
-        )
-        new_bds = BdsPlanetScraper.compute_building_age(
-            approval_date=v_app_date,
-            total_floors=v_floors,
-            household_count=v_households,
-        )
-        old_redev = p.asil.is_redev_zone
-        old_redev_name = p.asil.redev_zone_name
-        sanitized_asil = AsilScraper.verify_and_sanitize_asil_data(
-            asil=p.asil.model_copy(deep=True),
-            address=cleaned_addr,
-            property_type=v_type,
-            building_age_years=new_bds.building_age_years,
-            built_year=new_bds.built_year,
-        )
-        abnormal_check = detect_abnormal_discount_and_resale_risk(p)
-        has_resale_warning_in_rationale = (
-            any("재매각" in r for r in p.recommendation.rationale)
-            if p.recommendation
-            else False
-        )
-        expected_ancillary = (
-            calculate_acquisition_tax_and_eviction(
-                p.recommendation.optimal_bid,
-                v_type,
-                p.exclusive_area_m2,
-                p.occupant_type,
-            )[0]
-            if p.recommendation
-            else 0
-        )
-        lawd_changed = exp_lawd != "11000" and (p.molit.lawd_cd != exp_lawd or p.molit.bjdong_cd != exp_bjdong)
-
-        # 지분매각(공유지분 경매) 여부 재검증 (기존 DB에 정상 매물로 오저장된 지분매각 보정)
-        known_share_note = KNOWN_SHARE_AUCTION_CASES.get((normalize_case_no(p.case_no), p.item_no), "")
-        est_mkt_for_share = p.recommendation.estimated_market_value if p.recommendation else p.molit.similar_area_avg_price
-        det_share, det_share_note = CourtAuctionParser.detect_share_auction(
-            text=f"{p.base_right_info} {p.occupancy_detail} {p.asil.asil_case_summary}",
-            address=cleaned_addr,
-            property_type=v_type,
-            exclusive_area_m2=p.exclusive_area_m2,
-            appraisal_price=p.appraisal_price,
-            reference_market_value=est_mkt_for_share,
-        )
-        should_be_share = bool(p.is_share_auction or known_share_note or det_share)
-        resolved_share_note = known_share_note or p.share_ratio_note or det_share_note
-        share_changed = (should_be_share and not p.is_share_auction) or (
-            should_be_share and p.is_attractive
-        )
-
-        needs_recalc = (
-            p.court_code != expected_cc
-            or cleaned_addr != p.address
-            or lawd_changed
-            or share_changed
-            or v_type != p.property_type
-            or p.naver_land.verified_property_type != v_type
-            or not p.naver_land.verification_source
-            or v_app_date != p.bdsplanet.approval_date
-            or v_floors != p.bdsplanet.total_floors
-            or v_households != p.bdsplanet.household_count
-            or sanitized_asil.is_redev_zone != old_redev
-            or sanitized_asil.redev_zone_name != old_redev_name
-            or (abnormal_check["is_abnormal_low_min_bid"] and not has_resale_warning_in_rationale)
-            or p.official_price.official_price % 1_000_000 != 0
-            or (p.recommendation and p.recommendation.estimated_eviction_and_tax != expected_ancillary)
-        )
-        if needs_recalc:
-            p.court_code = expected_cc
-            p.address = cleaned_addr
-            if should_be_share:
-                p.is_share_auction = True
-                p.share_ratio_note = resolved_share_note
-                p.has_rights_defect = True
-                if "지분" not in (p.base_right_info or ""):
-                    p.base_right_info = f"🚨 지분매각(공유지분 경매) — {resolved_share_note}"
-            if exp_lawd != "11000":
-                p.molit.lawd_cd = exp_lawd
-                p.molit.bjdong_cd = exp_bjdong
-                if exp_dong:
-                    p.molit.dong_name = exp_dong
-            p.property_type = v_type
-            p.naver_land.verified_property_type = v_type
-            p.naver_land.verification_source = v_src
-            p.bdsplanet = new_bds
-            p.asil = sanitized_asil
-            if p.official_price.official_price % 1_000_000 != 0:
-                p.official_price.official_price = int(round(p.official_price.official_price, -6))
-            props[idx] = evaluate_and_recommend(p, history)
-            new_pk = (props[idx].court_code, props[idx].case_no, props[idx].item_no)
-            if new_pk != old_pk:
-                delete_property_by_pk(*old_pk)
-            upsert_property(props[idx])
-            updated_any = True
-
-    if updated_any:
-        props = load_all_properties(attractive_only=False)
-    return props
+    return _collector_reverify(enable_network=enable_network)
 
 
 # 기본 파이프라인 정적 시드 사건번호 (사용자 직접 검색 사건과 구분하기 위한 집합)
@@ -882,12 +378,9 @@ def record_case_search_history(
         rec_agg = prop.recommendation.aggressive_bid if prop.recommendation else prop.min_bid_price
         est_mkt = prop.recommendation.estimated_market_value if prop.recommendation else prop.appraisal_price
 
-        known_out = KNOWN_CASE_OUTCOME_UPDATES.get((norm_case, item_no), {})
-        default_note = str(known_out.get("outcome_note") or "")
         if not outcome_note:
             outcome_note = (
-                default_note
-                or (existing_rec.outcome_note if existing_rec and existing_rec.outcome_note else "")
+                (existing_rec.outcome_note if existing_rec and existing_rec.outcome_note else "")
                 or f"{prop.failed_count}회 유찰 · 매각기일({prop.auction_date}) 최저가 {prop.min_bid_price:,}원 진행 중"
             )
 
@@ -895,11 +388,7 @@ def record_case_search_history(
         sec_price = (
             second_bid_price
             if second_bid_price is not None
-            else (
-                int(known_out["second_bid_price"])
-                if known_out.get("second_bid_price")
-                else (existing_rec.second_bid_price if existing_rec else None)
-            )
+            else (existing_rec.second_bid_price if existing_rec else None)
         )
         win_ratio_app = (
             round((win_price / prop.appraisal_price) * 100, 1)
@@ -914,7 +403,6 @@ def record_case_search_history(
         bidders_cnt = prop.bidders_count or (existing_rec.bidders_count if existing_rec else None)
         resolved_sold_date = (
             sold_date
-            or (str(known_out["sold_date"]) if known_out.get("sold_date") else None)
             or (existing_rec.sold_date if existing_rec else None)
             or (prop.auction_date if win_price else None)
         )
@@ -968,7 +456,6 @@ def record_case_search_history(
 
         status_str = "낙찰" if win_price else prop.status
 
-        known_failed_dt = str(known_out["last_failed_date"]) if known_out.get("last_failed_date") else None
         resolved_last_failed_date = infer_last_failed_date(
             auction_date=prop.auction_date,
             failed_count=prop.failed_count,
@@ -976,7 +463,6 @@ def record_case_search_history(
             prev_auction_date=prev_auction_dt,
             explicit_failed_date=(
                 last_failed_date
-                or known_failed_dt
                 or (existing_rec.last_failed_date if existing_rec else None)
             ),
         )
@@ -1159,219 +645,10 @@ def sync_searched_cases_auction_status(
     item_no: Optional[int] = None,
     enable_network: bool = False,
 ) -> List[CaseSearchHistoryRecord]:
-    """
-    기존에 사건번호로 검색·저장된 모든 매물(또는 지정 사건번호)에 대해:
-    1) 검색 히스토리 테이블(case_search_history)에 누락된 과거 검색 건들을 자동 백필(Backfill)하고,
-    2) 대법원 법원경매정보 공식 API(PGJ15A/PGJ15B)를 최우선 조회하여
-       이후의 경매 진행 현황(낙찰/매각허가, 취하·종국, 추가 유찰, 최저매각가 변동, 차기 매각기일)을 추적하며,
-    3) auction_properties, winning_bid_history, case_search_history 3개 테이블을 일괄 동기화합니다.
-    """
-    from datetime import date as _date
-    import httpx
-    from bs4 import BeautifulSoup
-    from app.scrapers.court_status_sync import (
-        create_courtauction_session,
-        fetch_courtauction_live_status,
-    )
-    from app.scrapers.parsers import DEFAULT_HEADERS
+    """Compatibility wrapper — canonical implementation moved to `collector.jobs.status_sync`."""
+    from collector.jobs.status_sync import sync_searched_cases_auction_status as _collector_sync
 
-    init_db()
-    all_props = load_all_properties(attractive_only=False)
-    history = load_winning_history()
-    today_str = _date.today().isoformat()
-    existing_searched_keys = {
-        (normalize_case_no(r.case_no), int(r.item_no or 1))
-        for r in load_case_search_history()
-    }
-
-    target_norm = normalize_case_no(case_no) if case_no else None
-    court_client = create_courtauction_session() if enable_network else None
-
-    try:
-        for p in all_props:
-            norm_c = normalize_case_no(p.case_no)
-            if target_norm and norm_c != target_norm:
-                continue
-            if item_no is not None and p.item_no != item_no:
-                continue
-
-            # 정적 기본 시드 7건: 기일이 이미 지난 경우 stale '진행중' 상태를 기일경과로 정리
-            is_static_seed = norm_c in STATIC_PIPELINE_SEED_CASES
-            if is_static_seed and not target_norm:
-                if p.auction_date and p.auction_date < today_str and p.status == "진행중":
-                    p.status = "기일경과(종료)"
-                    upsert_property(p)
-                continue
-
-            # 대법원 실시간 대량 수집 물건은 사용자 직접 검색 히스토리(case_search_history)를 오염시키지 않도록 분리
-            is_official_live_row = (
-                "대법원 공식" in (p.asil.asil_case_summary or "")
-                or "대법원 공식" in (p.naver_land.verification_source or "")
-            )
-            is_in_search_history = (norm_c, int(p.item_no or 1)) in existing_searched_keys
-            if is_official_live_row and not target_norm and not is_in_search_history:
-                # 이미 최종 종료된 건 스킵
-                if p.winning_bid_price or p.status in ("낙찰", "종료(취하·기각)", "기일경과(종료)"):
-                    continue
-                # 미래 매각기일 물건은 오프라인/배치 상태조회 불필요 (기일이 도래·경과한 건만 추적)
-                if not p.auction_date or p.auction_date > today_str:
-                    continue
-                if not enable_network:
-                    if p.auction_date < today_str and p.status in ("진행중", "유찰(차기진행)"):
-                        p.status = "기일경과(결과집계중)"
-                        upsert_property(p)
-                    continue
-
-            # 이미 최종 낙찰·종료 확정된 사건은 전체 배치 동기화 시 불필요한 대법원 재조회 생략 (WAF/속도 보호)
-            if (
-                enable_network
-                and not target_norm
-                and (p.winning_bid_price or p.status in ("낙찰", "종료(취하·기각)"))
-            ):
-                continue
-
-            outcome: Optional[Dict[str, Any]] = None
-
-            # 1) 대법원 공식 API(PGJ15A/PGJ15B) 최우선 조회 (실시간 대법원 데이터가 하드코딩 스냅샷보다 항상 최신)
-            if enable_network:
-                outcome = fetch_courtauction_live_status(
-                    case_no=norm_c,
-                    item_no=p.item_no,
-                    court_code=p.court_code,
-                    court_name=p.court_name,
-                    address=p.address,
-                    appraisal_price=p.appraisal_price,
-                    client=court_client,
-                    delay_sec=0.4,
-                )
-
-            # 2) 공식 조회 실패 시 카탈로그 + 네이버 웹 스니펫 fallback
-            if outcome is None:
-                snippets = ""
-                if enable_network and settings.NAVER_SEARCH_BASE_URL and (norm_c, p.item_no) not in KNOWN_CASE_OUTCOME_UPDATES:
-                    try:
-                        with httpx.Client(headers=DEFAULT_HEADERS, timeout=5.0, follow_redirects=True) as client:
-                            resp = client.get(
-                                settings.NAVER_SEARCH_BASE_URL,
-                                params={"query": f"{norm_c} 경매 매각기일 최저가 낙찰 결과"},
-                            )
-                            if resp.status_code == 200:
-                                soup = BeautifulSoup(resp.text, "lxml")
-                                snippets = soup.get_text(" ", strip=True)
-                    except Exception:
-                        snippets = ""
-
-                outcome = parse_auction_outcome_from_snippets(
-                    case_no=norm_c,
-                    item_no=p.item_no,
-                    appraisal_price=p.appraisal_price,
-                    current_min_bid=p.min_bid_price,
-                    current_failed=p.failed_count,
-                    current_auction_date=p.auction_date,
-                    snippets=snippets,
-                )
-
-                # 오프라인 스냅샷 fallback이 이미 대법원 실시간 조회로 확보된 최신 기일·낙찰 결과를 과거 값으로 되돌리지 않도록 보호
-                if not enable_network:
-                    out_dt = str(outcome.get("auction_date") or "")
-                    if p.winning_bid_price and not outcome.get("winning_bid_price"):
-                        continue
-                    if p.auction_date and out_dt and p.auction_date > out_dt and not outcome.get("winning_bid_price"):
-                        continue
-
-            new_status = str(outcome.get("status") or p.status)
-            new_date = str(outcome.get("auction_date") or p.auction_date)
-            new_min = int(outcome.get("min_bid_price") or p.min_bid_price)
-            new_failed = int(outcome.get("failed_count") if outcome.get("failed_count") is not None else p.failed_count)
-            win_price = int(outcome["winning_bid_price"]) if outcome.get("winning_bid_price") else p.winning_bid_price
-            sec_price = int(outcome["second_bid_price"]) if outcome.get("second_bid_price") else None
-            bidders_cnt = int(outcome["bidders_count"]) if outcome.get("bidders_count") else p.bidders_count
-            sold_dt = str(outcome.get("sold_date") or new_date) if win_price else None
-            last_failed_dt = str(outcome["last_failed_date"]) if outcome.get("last_failed_date") else None
-            note = str(outcome.get("outcome_note") or "")
-            prev_failed_cnt = p.failed_count
-            prev_min_bid = p.min_bid_price
-            prev_auction_dt = p.auction_date
-
-            # 안전장치: 네트워크 조회에서도 새 기일이 나오지 않고 기존 매각기일이 오늘보다 과거인 경우 '기일경과'로 전환
-            if (
-                not win_price
-                and new_status in ("진행중", "유찰(차기진행)")
-                and new_date
-                and new_date < today_str
-            ):
-                new_status = "기일경과(결과집계중)"
-                if not note:
-                    note = f"매각기일({new_date}) 경과 — 대법원 차기 공고 미확인(종료/집계중)"
-
-            changed = (
-                p.status != new_status
-                or p.auction_date != new_date
-                or p.min_bid_price != new_min
-                or p.failed_count != new_failed
-                or p.winning_bid_price != win_price
-            )
-
-            if changed:
-                val = CourtAuctionParser.validate_appraisal_and_min_bid(
-                    appraisal_price=p.appraisal_price,
-                    min_bid_price=new_min,
-                    failed_count=new_failed,
-                )
-                p.min_bid_price = val["min_bid_price"]
-                p.bid_deposit = val["bid_deposit"]
-                p.failed_count = val["failed_count"]
-                p.auction_date = new_date
-                p.status = "낙찰" if win_price else new_status
-                if win_price:
-                    p.winning_bid_price = win_price
-                    p.winning_bid_ratio = round((win_price / p.appraisal_price) * 100, 1)
-                    p.bidders_count = bidders_cnt or 8
-                p = evaluate_and_recommend(p, history)
-                upsert_property(p)
-
-            if win_price and norm_c != "2025타경101204":
-                resolved_sec = sec_price or int(round(max(p.min_bid_price, win_price * 0.975), -5))
-                _sync_winning_record_from_property(
-                    prop=p,
-                    winning_bid_price=win_price,
-                    second_bid_price=resolved_sec,
-                    bidders_count=bidders_cnt or 8,
-                    sold_date=sold_dt or p.auction_date,
-                )
-
-            if not last_failed_dt and p.failed_count >= 1:
-                last_failed_dt = infer_last_failed_date(
-                    auction_date=p.auction_date,
-                    failed_count=p.failed_count,
-                    outcome_note=note,
-                    prev_auction_date=prev_auction_dt,
-                )
-
-            is_newly_failed = bool(
-                not win_price
-                and (
-                    "유찰" in p.status
-                    or p.failed_count > prev_failed_cnt
-                    or (prev_min_bid > 0 and p.min_bid_price < prev_min_bid)
-                )
-            )
-
-            if target_norm or is_in_search_history or not is_official_live_row:
-                record_case_search_history(
-                    prop=p,
-                    source="sync",
-                    outcome_note=note,
-                    second_bid_price=sec_price,
-                    sold_date=sold_dt,
-                    last_failed_date=last_failed_dt,
-                    newly_failed_in_last_sync=True if is_newly_failed else None,
-                )
-    finally:
-        if court_client is not None:
-            court_client.close()
-
-    return load_case_search_history()
+    return _collector_sync(case_no=case_no, item_no=item_no, enable_network=enable_network)
 
 
 def load_failed_searched_cases(
@@ -1489,7 +766,7 @@ def update_searched_case_outcome(
     prev_min_bid = prop.min_bid_price
 
     if min_bid_price is not None or failed_count is not None:
-        val = CourtAuctionParser.validate_appraisal_and_min_bid(
+        val = validate_appraisal_and_min_bid(
             appraisal_price=prop.appraisal_price,
             min_bid_price=int(min_bid_price or prop.min_bid_price),
             failed_count=int(failed_count if failed_count is not None else prop.failed_count),
@@ -1578,33 +855,19 @@ def update_searched_case_outcome(
 
 
 def ensure_seeded() -> None:
+    """
+    DB 스키마 초기화만 수행합니다. (웹 요청 시 수집/재검증 실행을 제거하여 앱 응답 속도를 보장합니다.)
+    최초 빈 DB인 경우에만 1회 초기 시드를 수행합니다.
+    """
     init_db()
-    props = load_all_properties(attractive_only=False)
-    has_2768 = any(p.case_no == "2025타경2768" for p in props)
-    has_2577_v2 = any(
-        p.case_no == "2025타경2577" and p.item_no == 2 and p.appraisal_price == 1_180_000_000
-        for p in props
-    )
-    if not props or not has_2768 or not has_2577_v2:
-        props, history = run_scraping_and_analysis_pipeline()
-        save_pipeline_results(props, history)
-
     with get_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT payload_json FROM winning_bid_history LIMIT 1")
-            row = cur.fetchone()
-    if row:
-        sample = WinningBidRecord.model_validate_json(row["payload_json"])
-        if sample.suggested_optimal_bid == 0 or sample.second_bid_price == 0:
-            props, history = run_scraping_and_analysis_pipeline()
-            save_pipeline_results(props, history)
+            cur.execute("SELECT COUNT(*) AS cnt FROM auction_properties")
+            cnt = int((cur.fetchone() or {}).get("cnt") or 0)
+    if cnt == 0:
+        from collector.jobs.status_sync import ensure_initial_seed
 
-    # 기존 수집되어 저장된 매물 중 오염/오분류된 건들을 일괄 재검증 및 보정 저장
-    reverify_and_sync_all_stored_properties(enable_network=False)
-    # 검색했던 사건번호 히스토리 백필 및 이후 낙찰·유찰 진행 상황 자동 동기화
-    sync_searched_cases_auction_status(enable_network=False)
-    # 안전 매물 자동 스크리닝 및 관심 매물 풀(watchlist_pool) 적재 동기화
-    screen_and_sync_watchlist_pool()
+        ensure_initial_seed()
 
 
 def upsert_watchlist_pool_item(
@@ -1949,17 +1212,6 @@ def _is_large_apartment_candidate(
         return False
 
     households = int(prop.bdsplanet.household_count or 0)
-    if households <= 0:
-        from app.scrapers.parsers import BdsPlanetScraper
-        households = BdsPlanetScraper.verify_household_count(
-            address=prop.address,
-            complex_name=prop.naver_land.complex_or_area_name,
-            asil_text=prop.asil.asil_case_summary,
-            fallback_households=0,
-            enable_network=False,
-        )
-        if households > 0:
-            prop.bdsplanet.household_count = households
     return households >= min_households
 
 
