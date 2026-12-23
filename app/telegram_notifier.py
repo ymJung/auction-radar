@@ -18,10 +18,14 @@ from app.database import (
     get_or_analyze_property_by_case_no,
     load_all_properties,
     load_case_search_history,
+    load_failed_searched_cases,
+    load_large_apartment_auctions,
     load_property_by_case_no,
     load_watchlist_pool,
     load_winning_history,
     load_winning_record_by_case_no,
+    mark_failed_searched_cases_notified,
+    mark_large_apartment_alerts_notified,
     save_pipeline_results,
     sync_searched_cases_auction_status,
 )
@@ -111,6 +115,10 @@ def build_main_menu_keyboard() -> Dict[str, Any]:
                 {"text": "✨ 매력 매물 TOP 목록 (클릭해서 상세)", "callback_data": "menu:attractive"},
             ],
             [
+                {"text": "🏙 500세대+ 아파트 경매 전용", "callback_data": "menu:large_apt"},
+                {"text": "📉 조회사건 중 유찰 매물", "callback_data": "menu:failed_searched"},
+            ],
+            [
                 {"text": "🔥 ③ 아실 재개발 구역 매물", "callback_data": "menu:redev"},
                 {"text": "💎 ⑤ 공시가×126% 무피/소액", "callback_data": "menu:zerogap"},
             ],
@@ -129,9 +137,9 @@ def build_persistent_reply_keyboard() -> Dict[str, Any]:
     """채팅창 하단 고정 앱 버튼 (ReplyKeyboardMarkup)"""
     return {
         "keyboard": [
-            [{"text": "📑 간편 요약표"}, {"text": "🔎 사건번호 조회 안내"}, {"text": "✨ 매력 매물 목록"}],
+            [{"text": "📑 간편 요약표"}, {"text": "🏙 500세대+ 아파트"}, {"text": "✨ 매력 매물 목록"}],
             [{"text": "🔥 재개발 매물"}, {"text": "💎 보증보험 126% 매물"}, {"text": "📊 낙찰가율 추적 DB"}],
-            [{"text": "2025타경 2768"}, {"text": "🔄 즉시 재스크래핑"}, {"text": "🏠 메인 메뉴"}],
+            [{"text": "🔎 사건번호 조회 안내"}, {"text": "📉 유찰 조회매물"}, {"text": "🏠 메인 메뉴"}],
         ],
         "resize_keyboard": True,
         "is_persistent": True,
@@ -392,8 +400,14 @@ def build_property_detail_view(
     rec = prop.recommendation
 
     if tab == "summary":
-        status_badge = "✅ 매력 매물 적합" if prop.is_attractive else "🚫 조건 미충족 주의"
-        if prop.attractiveness_score >= 85:
+        status_badge = (
+            "🚨 지분매각(공유지분) 주의"
+            if prop.is_share_auction
+            else ("✅ 매력 매물 적합" if prop.is_attractive else "🚫 조건 미충족 주의")
+        )
+        if prop.is_share_auction:
+            grade_str = "🚨 특수물건 (지분매각 — 대출/전세 불가)"
+        elif prop.attractiveness_score >= 85:
             grade_str = "🌟 S등급 (초우량 매력 매물)"
         elif prop.attractiveness_score >= 75:
             grade_str = "✨ A등급 (우량 매력 매물)"
@@ -402,6 +416,17 @@ def build_property_detail_view(
         else:
             grade_str = "⚠️ C등급 (권리/수익 리스크 주의)"
 
+        share_warning_lines = (
+            [
+                "",
+                f"🚨 <b>[지분매각(공유지분) 경고 — 싼 급매물 오판 주의!]</b>",
+                f" • {html.escape(prop.share_ratio_note or '전체 소유권이 아닌 일부 지분만 매각되는 특수물건입니다.')}",
+                " • 일반 주담대·신생아특례·생애최초·전세(126%) 불가 / 공유자 우선매수신고권 확인 필수",
+            ]
+            if prop.is_share_auction
+            else []
+        )
+
         text = "\n".join(
             [
                 f"🏛 <b>[{prop.case_no} (물건번호 {prop.item_no})] {prop.property_type} 권리관계 · 매력도 · 적정경매가 분석</b>",
@@ -409,6 +434,7 @@ def build_property_detail_view(
                 f"📍 <b>소재지</b>: {prop.address} (전용 {prop.exclusive_area_m2}㎡ / 대지권 {prop.land_share_m2}㎡)",
                 f"⚖️ <b>관할/기일</b>: {prop.court_name} (법원코드 {prop.court_code}) | 매각기일 {prop.auction_date} ({prop.failed_count}회 유찰)",
                 f"💰 <b>감정가</b>: {format_eok_man(prop.appraisal_price)} | <b>최저매각가</b>: {format_eok_man(prop.min_bid_price)}",
+                *share_warning_lines,
                 "",
                 "🛡 <b>[1. 권리관계 및 점유·관리비 분석 (매물이 어떤지)]</b>",
                 f" • <b>말소기준권리/등기</b>: {prop.base_right_info}",
@@ -742,8 +768,9 @@ def build_search_history_view(sync_first: bool = False) -> tuple[str, Dict[str, 
                 sim_note = f"📏 실제 낙찰가가 추천 적정가보다 +{format_eok_man(abs(r.gap_optimal_vs_winning or 0))} 높음"
             status_line = f"  {win_badge}\n  └ {sim_note}"
         else:
+            failed_dt_str = f" · 📉 최근유찰일: <b>{r.last_failed_date}</b>" if r.last_failed_date else ""
             status_line = (
-                f"  ⏳ <b>{r.current_status}</b> | 매각기일: <b>{r.current_auction_date}</b>\n"
+                f"  ⏳ <b>{r.current_status}</b>{failed_dt_str} | 차기 매각기일: <b>{r.current_auction_date}</b>\n"
                 f"  └ 현재 최저가: <b>{format_eok_man(r.current_min_bid_price)}</b> ({r.current_failed_count}회 유찰)"
             )
 
@@ -765,6 +792,11 @@ def build_search_history_view(sync_first: bool = False) -> tuple[str, Dict[str, 
 
     inline_rows.append(
         [
+            {"text": "📉 조회사건 중 유찰 매물만 모아보기", "callback_data": "menu:failed_searched"},
+        ]
+    )
+    inline_rows.append(
+        [
             {"text": "🔄 검색사건 낙찰·진행상황 즉시 업데이트", "callback_data": "action:sync_search_history"},
         ]
     )
@@ -775,6 +807,411 @@ def build_search_history_view(sync_first: bool = False) -> tuple[str, Dict[str, 
         ]
     )
     return "\n".join(lines), {"inline_keyboard": inline_rows}
+
+
+def format_failed_searched_cases_message(
+    records: List[CaseSearchHistoryRecord],
+    is_weekly_new_alert: bool = False,
+) -> str:
+    """
+    내가 조회했던 사건번호 중 유찰(또는 주간 신규/추가 유찰)된 매물 목록을
+    최근 유찰일자·차기 매각기일·최저가 변동·추천 적정가와 함께 텔레그램 HTML 메시지로 포맷합니다.
+    """
+    if not records:
+        return (
+            "📉 <b>[내가 조회한 사건 중 유찰 매물 알림]</b>\n"
+            "현재 조회 이력 중 새롭게 유찰된 경매 사건이 없습니다."
+        )
+
+    title = (
+        f"📉 <b>[주간 알림: 내가 조회한 사건 중 새롭게 유찰된 매물 ({len(records)}건)]</b>"
+        if is_weekly_new_alert
+        else f"📉 <b>[내가 조회한 사건 중 유찰 매물 모아보기 ({len(records)}건)]</b>"
+    )
+    subtitle = (
+        "내가 검색했던 경매 물건 중 유찰되어 최저가가 내려간 매물입니다. <b>최근 유찰일자</b>와 <b>차기 매각기일</b>을 확인하세요!"
+    )
+    lines = [
+        title,
+        subtitle,
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
+    for idx, r in enumerate(records[:15], 1):
+        case_label = format_case_with_item(r.case_no, r.item_no)
+        failed_dt = r.last_failed_date or "유찰일 확인중"
+        ratio_pct = (
+            int(round((r.current_min_bid_price / r.appraisal_price) * 100))
+            if r.appraisal_price > 0
+            else 80
+        )
+        pyeong = round(r.exclusive_area_m2 / 3.3058, 1)
+        new_badge = " 🔥<b>[신규/추가유찰]</b>" if (
+            r.newly_failed_in_last_sync
+            or "유찰" in r.current_status
+            or r.current_failed_count > r.initial_failed_count
+            or (r.initial_min_bid_price > 0 and r.current_min_bid_price < r.initial_min_bid_price)
+        ) else ""
+        price_change_str = (
+            f"{format_eok_man(r.initial_min_bid_price)} → <b>{format_eok_man(r.current_min_bid_price)} ({ratio_pct}%)</b>"
+            if (r.initial_min_bid_price > 0 and r.initial_min_bid_price != r.current_min_bid_price)
+            else f"<b>{format_eok_man(r.current_min_bid_price)} ({ratio_pct}%)</b>"
+        )
+        lines.append(
+            f"\n<b>{idx}. [{case_label}]</b> ({r.court_name}){new_badge}\n"
+            f"  📍 {html.escape(r.address)} ({r.property_type} · {r.exclusive_area_m2}㎡ / {pyeong}평)\n"
+            f"  📉 <b>최근 유찰일자: {failed_dt}</b> ({r.current_failed_count}회 유찰) | 📅 <b>차기 매각기일: {r.current_auction_date}</b>\n"
+            f"  💰 감정가 {format_eok_man(r.appraisal_price)} | 최저가: {price_change_str}\n"
+            f"  🎯 당시 AI 추천 적정가: <b>{format_eok_man(r.suggested_optimal_bid)}</b> (보수 {format_eok_man(r.suggested_conservative_bid)})"
+        )
+
+    return "\n".join(lines)
+
+
+def build_failed_searched_cases_view(
+    only_newly_failed: bool = False,
+) -> tuple[str, Dict[str, Any]]:
+    """내가 조회했던 사건 중 유찰된 매물 모아보기 텔레그램 뷰 및 인라인 키보드 생성"""
+    ensure_seeded()
+    records = load_failed_searched_cases(only_newly_failed=only_newly_failed)
+    text = format_failed_searched_cases_message(records, is_weekly_new_alert=only_newly_failed)
+
+    inline_rows: List[List[Dict[str, str]]] = [
+        [
+            {
+                "text": f"{'✅ ' if not only_newly_failed else ''}📉 유찰 조회매물 전체",
+                "callback_data": "menu:failed_searched",
+            },
+            {
+                "text": f"{'✅ ' if only_newly_failed else ''}🔥 신규/추가 유찰만",
+                "callback_data": "menu:newly_failed_searched",
+            },
+        ]
+    ]
+    for idx, r in enumerate(records[:8], 1):
+        case_label = format_case_with_item(r.case_no, r.item_no)
+        inline_rows.append(
+            [
+                {
+                    "text": f"🔎 {idx}번 [{case_label}] 상세 & 입찰시뮬 ({r.last_failed_date or '-'} 유찰)",
+                    "callback_data": f"prop:{r.case_no}",
+                }
+            ]
+        )
+    inline_rows.append(
+        [
+            {"text": "🕒 전체 검색 히스토리", "callback_data": "menu:search_history"},
+            {"text": "🏠 메인 메뉴", "callback_data": "menu:home"},
+        ]
+    )
+    return text, {"inline_keyboard": inline_rows}
+
+
+async def send_weekly_failed_searched_cases_alert(
+    only_newly_failed: bool = True,
+    only_unnotified: bool = False,
+    mark_notified: bool = True,
+) -> Dict[str, Any]:
+    """
+    내가 조회했던 경매 사건 중 새롭게 유찰된 매물들을 모아서
+    최근 유찰일자·차기 매각기일·최저가 인하 내역과 함께 텔레그램으로 발송합니다.
+    (매주 정기 배치 또는 웹 대시보드 수동 발송에서 호출)
+    """
+    ensure_seeded()
+    records = load_failed_searched_cases(
+        only_newly_failed=only_newly_failed,
+        only_unnotified=only_unnotified,
+    )
+    # 만약 only_newly_failed=True로 조회했을 때 건수가 없으면 유찰된 조회 사건 전체를 폴백으로 확인 가능하도록 지원
+    if not records and not only_newly_failed:
+        records = load_failed_searched_cases(only_newly_failed=False)
+
+    if not records:
+        return {
+            "ok": True,
+            "skipped": True,
+            "failed_count": 0,
+            "formatted_text": "",
+            "message": "새롭게 유찰된 조회 사건이 없어 알림 발송을 생략합니다.",
+        }
+
+    alert_text = format_failed_searched_cases_message(
+        records,
+        is_weekly_new_alert=only_newly_failed,
+    )
+    _, kb = build_failed_searched_cases_view(only_newly_failed=only_newly_failed)
+
+    chat_id, active_token = get_bot2_credentials()
+    if not chat_id or not active_token:
+        return {
+            "ok": False,
+            "failed_count": len(records),
+            "formatted_text": alert_text,
+            "error": "~/.env 파일에 TELEGRAM_USER_ID 또는 TELEGRAM_BOT_2 토큰이 없습니다.",
+        }
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        me_resp = await client.get(f"https://api.telegram.org/bot{active_token}/getMe")
+        used_bot_username = (
+            me_resp.json().get("result", {}).get("username", "TELEGRAM_BOT_2")
+            if me_resp.status_code == 200
+            else "TELEGRAM_BOT_2"
+        )
+        r = await client.post(
+            f"https://api.telegram.org/bot{active_token}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": alert_text,
+                "parse_mode": "HTML",
+                "reply_markup": kb,
+            },
+        )
+        data = r.json()
+        if not data.get("ok"):
+            return {
+                "ok": False,
+                "failed_count": len(records),
+                "formatted_text": alert_text,
+                "error": data.get("description", "유찰된 조회 사건 텔레그램 발송 실패"),
+            }
+
+    if mark_notified:
+        mark_failed_searched_cases_notified(records)
+
+    masked_chat_id = f"{chat_id[:3]}****" if len(chat_id) > 3 else "****"
+    return {
+        "ok": True,
+        "skipped": False,
+        "failed_count": len(records),
+        "cases": [r.case_no for r in records],
+        "bot_username": used_bot_username,
+        "chat_id": masked_chat_id,
+        "message_id": data["result"]["message_id"],
+        "formatted_text": alert_text,
+    }
+
+
+def format_large_apartment_alert_message(
+    props: List[AuctionProperty],
+    min_households: int = 500,
+    is_new_only: bool = False,
+) -> str:
+    """
+    500세대 이상(설정 임계값 이상) 아파트 경매 전용 알림 텔레그램 HTML 메시지를 포맷합니다.
+    """
+    if not props:
+        return (
+            f"🏙 <b>[{min_households:,}세대 이상 아파트 경매 전용 알림]</b>\n"
+            f"현재 조건을 충족하는 진행 중 {min_households:,}세대 이상 아파트 경매 매물이 없습니다."
+        )
+
+    title = (
+        f"🏙 <b>[신규/유찰 알림: {min_households:,}세대 이상 대단지 아파트 경매 ({len(props)}건)]</b>"
+        if is_new_only
+        else f"🏙 <b>[{min_households:,}세대 이상 대단지 아파트 경매 전용 리포트 ({len(props)}건)]</b>"
+    )
+    subtitle = (
+        f"• 필터: <b>아파트 전용 · {min_households:,}세대 이상 · 진행중(낙찰/지분매각 제외)</b>\n"
+        f"• 정렬: 세대수 많은 순 (클릭하여 권리분석·추천입찰가 상세 확인)"
+    )
+    lines = [
+        title,
+        subtitle,
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
+
+    for idx, p in enumerate(props[:15], 1):
+        case_label = format_case_with_item(p.case_no, p.item_no)
+        households = int(p.bdsplanet.household_count or 0)
+        pyeong = round(p.exclusive_area_m2 / 3.3058, 1)
+        ratio_pct = (
+            int(round((p.min_bid_price / p.appraisal_price) * 100))
+            if p.appraisal_price > 0
+            else 0
+        )
+        rec_str = ""
+        if p.recommendation and not p.is_share_auction:
+            rec_str = (
+                f" | 🎯 적정추천 <b>{format_eok_man(p.recommendation.optimal_bid)}</b>"
+                f" (보수 {format_eok_man(p.recommendation.conservative_bid)})"
+            )
+        if p.is_share_auction:
+            risk_badge = "🚨지분매각"
+        elif not p.has_tenant and not p.has_rights_defect:
+            risk_badge = "✅임차인無·권리깨끗"
+        elif p.has_rights_defect:
+            risk_badge = "⚠️권리확인필요"
+        else:
+            risk_badge = f"👤{p.occupant_type}"
+
+        lines.append(
+            f"\n<b>{idx}. [{case_label}] 🏙 {households:,}세대</b> ({p.court_name})\n"
+            f"  📍 {html.escape(p.address)} ({p.exclusive_area_m2}㎡ / {pyeong}평)\n"
+            f"  💰 감정 {format_eok_man(p.appraisal_price)} → 최저 <b>{format_eok_man(p.min_bid_price)} ({ratio_pct}%, {p.failed_count}회 유찰)</b>\n"
+            f"  📅 매각기일 <b>{p.auction_date}</b> | {risk_badge}{rec_str}"
+        )
+
+    if len(props) > 15:
+        lines.append(f"\n<i>… 외 {len(props) - 15}건 추가 매물은 웹 대시보드에서 확인하세요.</i>")
+
+    return "\n".join(lines)
+
+
+def build_large_apartment_alert_view(
+    min_households: Optional[int] = None,
+    include_share_auction: bool = False,
+) -> tuple[str, Dict[str, Any]]:
+    """500세대 이상 아파트 경매 전용 텔레그램 뷰 및 인라인 키보드 생성"""
+    ensure_seeded()
+    threshold = int(
+        min_households if min_households is not None else settings.LARGE_APT_MIN_HOUSEHOLDS
+    )
+    props = load_large_apartment_auctions(
+        min_households=threshold,
+        exclude_sold=True,
+        exclude_share_auction=not include_share_auction,
+        only_unnotified=False,
+    )
+    text = format_large_apartment_alert_message(
+        props,
+        min_households=threshold,
+        is_new_only=False,
+    )
+
+    inline_rows: List[List[Dict[str, str]]] = [
+        [
+            {
+                "text": f"{'✅ ' if threshold == 500 else ''}🏙 500세대+ 전체",
+                "callback_data": "menu:large_apt",
+            },
+            {
+                "text": f"{'✅ ' if threshold == 1000 else ''}🏢 1,000세대+ 대단지",
+                "callback_data": "menu:large_apt_1000",
+            },
+        ]
+    ]
+    for idx, p in enumerate(props[:8], 1):
+        case_label = format_case_with_item(p.case_no, p.item_no)
+        short_addr = p.address.split()[1:4]
+        short_label = " ".join(short_addr) if short_addr else p.address[:16]
+        inline_rows.append(
+            [
+                {
+                    "text": f"🏙 {idx}. [{case_label}] {short_label} ({p.bdsplanet.household_count:,}세대)",
+                    "callback_data": f"prop:{p.case_no}",
+                }
+            ]
+        )
+    inline_rows.append(
+        [
+            {"text": "📑 간편 요약표", "callback_data": "sumtab:all"},
+            {"text": "🏠 메인 메뉴", "callback_data": "menu:home"},
+        ]
+    )
+    return text, {"inline_keyboard": inline_rows}
+
+
+async def send_large_apartment_auction_alert(
+    min_households: Optional[int] = None,
+    only_unnotified: bool = True,
+    mark_notified: bool = True,
+    include_share_auction: bool = False,
+) -> Dict[str, Any]:
+    """
+    500세대 이상(설정 임계값 이상) 아파트 경매 물건만 필터링하여 전용 텔레그램 알림을 발송합니다.
+    - only_unnotified=True(정기 배치 기본값): 신규 발굴되었거나 추가 유찰된 500세대+ 아파트만 중복 없이 발송
+    - only_unnotified=False(수동 즉시 조회/발송): 현재 진행 중인 모든 500세대+ 아파트 전체 발송
+    """
+    ensure_seeded()
+    threshold = int(
+        min_households if min_households is not None else settings.LARGE_APT_MIN_HOUSEHOLDS
+    )
+    props = load_large_apartment_auctions(
+        min_households=threshold,
+        exclude_sold=True,
+        exclude_share_auction=not include_share_auction,
+        only_unnotified=only_unnotified,
+    )
+
+    if not props:
+        return {
+            "ok": True,
+            "skipped": True,
+            "min_households": threshold,
+            "matched_count": 0,
+            "cases": [],
+            "formatted_text": "",
+            "message": f"신규 또는 추가 유찰된 {threshold:,}세대 이상 아파트 경매 물건이 없어 알림 발송을 생략합니다.",
+        }
+
+    alert_text = format_large_apartment_alert_message(
+        props,
+        min_households=threshold,
+        is_new_only=only_unnotified,
+    )
+    _, kb = build_large_apartment_alert_view(
+        min_households=threshold,
+        include_share_auction=include_share_auction,
+    )
+
+    chat_id, active_token = get_bot2_credentials()
+    if not chat_id or not active_token:
+        return {
+            "ok": False,
+            "min_households": threshold,
+            "matched_count": len(props),
+            "cases": [p.case_no for p in props],
+            "formatted_text": alert_text,
+            "error": "~/.env 파일에 TELEGRAM_USER_ID 또는 TELEGRAM_BOT_2 토큰이 없습니다.",
+        }
+
+    chunks = split_text_into_chunks(alert_text, max_chunk_size=3800)
+    sent_msg_id = None
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        me_resp = await client.get(f"https://api.telegram.org/bot{active_token}/getMe")
+        used_bot_username = (
+            me_resp.json().get("result", {}).get("username", "TELEGRAM_BOT_2")
+            if me_resp.status_code == 200
+            else "TELEGRAM_BOT_2"
+        )
+        for idx, chunk in enumerate(chunks):
+            payload: Dict[str, Any] = {
+                "chat_id": chat_id,
+                "text": chunk,
+                "parse_mode": "HTML",
+            }
+            if idx == len(chunks) - 1:
+                payload["reply_markup"] = kb
+            r = await client.post(
+                f"https://api.telegram.org/bot{active_token}/sendMessage",
+                json=payload,
+            )
+            data = r.json()
+            if not data.get("ok"):
+                return {
+                    "ok": False,
+                    "min_households": threshold,
+                    "matched_count": len(props),
+                    "cases": [p.case_no for p in props],
+                    "formatted_text": alert_text,
+                    "error": data.get("description", "500세대+ 아파트 전용 알림 발송 실패"),
+                }
+            sent_msg_id = data["result"]["message_id"]
+
+    if mark_notified:
+        mark_large_apartment_alerts_notified(props)
+
+    masked_chat_id = f"{chat_id[:3]}****" if len(chat_id) > 3 else "****"
+    return {
+        "ok": True,
+        "skipped": False,
+        "min_households": threshold,
+        "matched_count": len(props),
+        "cases": [p.case_no for p in props],
+        "bot_username": used_bot_username,
+        "chat_id": masked_chat_id,
+        "message_id": sent_msg_id,
+        "formatted_text": alert_text,
+    }
 
 
 async def send_telegram_case_analysis(case_no: str) -> Dict[str, Any]:
@@ -948,7 +1385,7 @@ async def send_telegram_report(
 ) -> Dict[str, Any]:
     """~/.env의 TELEGRAM_BOT_2 와 TELEGRAM_USER_ID를 사용하여 앱 버튼(Inline + Reply Keyboard)이 포함된 대화형 리포트 발송"""
     if dashboard_url is None:
-        dashboard_url = f"http://localhost:{settings.PORT}"
+        dashboard_url = settings.DASHBOARD_BASE_URL or f"http://localhost:{settings.PORT}"
     chat_id, active_token = get_bot2_credentials()
     if not chat_id or not active_token:
         return {
@@ -1165,6 +1602,7 @@ class TelegramBotPoller:
                 json={
                     "commands": [
                         {"command": "start", "description": "🏠 메인 메뉴 및 앱 버튼 열기"},
+                        {"command": "apt500", "description": "🏙 500세대 이상 대단지 아파트 경매 전용 조회"},
                         {"command": "summary", "description": "📑 간편 요약표 한눈에 보기 (평수·보수적추천가·낙찰가)"},
                         {"command": "case", "description": "🔎 사건번호로 권리관계·매력도·적정경매가 분석 (예: /case 2025타경 2768)"},
                         {"command": "attractive", "description": "✨ 추려낸 매력 매물 목록 보기"},
@@ -1304,6 +1742,16 @@ class TelegramBotPoller:
                 return build_history_view()
             if mode == "search_history":
                 return build_search_history_view(sync_first=False)
+            if mode == "failed_searched":
+                return build_failed_searched_cases_view(only_newly_failed=False)
+            if mode == "newly_failed_searched":
+                return build_failed_searched_cases_view(only_newly_failed=True)
+            if mode == "large_apt":
+                return build_large_apartment_alert_view(
+                    min_households=settings.LARGE_APT_MIN_HOUSEHOLDS
+                )
+            if mode == "large_apt_1000":
+                return build_large_apartment_alert_view(min_households=1000)
             if mode == "summary":
                 return build_summary_table_view(sub_filter="all")
             return build_property_list_view(mode)
@@ -1366,6 +1814,14 @@ class TelegramBotPoller:
             return build_history_view()
         if cleaned in ("/search_history", "/검색내역", "/추적", "🕒 내 검색사건 추적"):
             return build_search_history_view(sync_first=False)
+        if cleaned in ("/failed", "/유찰", "/유찰매물", "📉 유찰 조회매물", "유찰매물"):
+            return build_failed_searched_cases_view(only_newly_failed=False)
+        if cleaned in ("/apt500", "/대단지", "/500세대", "🏙 500세대+ 아파트", "500세대+ 아파트"):
+            return build_large_apartment_alert_view(
+                min_households=settings.LARGE_APT_MIN_HOUSEHOLDS
+            )
+        if cleaned in ("/apt1000", "/1000세대", "🏢 1000세대+ 아파트"):
+            return build_large_apartment_alert_view(min_households=1000)
         if cleaned in ("/sync", "/낙찰업데이트", "🔄 검색사건 낙찰업데이트"):
             return build_search_history_view(sync_first=True)
         if cleaned in ("/scrape", "🔄 즉시 재스크래핑"):

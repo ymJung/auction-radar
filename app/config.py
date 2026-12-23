@@ -21,7 +21,7 @@ class Settings:
     # Docker MySQL Configuration
     MYSQL_HOST: str = os.getenv("MYSQL_HOST", "127.0.0.1").strip()
     MYSQL_PORT: int = int(os.getenv("MYSQL_PORT", "3306"))
-    MYSQL_USER: str = os.getenv("MYSQL_USER", "devuser").strip()
+    MYSQL_USER: str = os.getenv("MYSQL_USER", "").strip()
     MYSQL_PASSWORD: str = os.getenv("MYSQL_PASSWORD", "").strip()
     MYSQL_DATABASE: str = os.getenv("MYSQL_DATABASE", "auction_radar").strip()
 
@@ -34,6 +34,11 @@ class Settings:
     # Optional Open API Keys
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
     MOLIT_API_KEY: str = os.getenv("MOLIT_API_KEY", "").strip()
+    KAKAO_JS_KEY: str = os.getenv("KAKAO_JS_KEY", "").strip()
+    KAKAO_REST_API_KEY: str = os.getenv("KAKAO_REST_API_KEY", "").strip()
+
+    # 전원주택 경매 썸네일 저장 경로
+    COUNTRY_HOUSE_THUMBS_DIR: Path = PROJECT_ROOT / "data" / "country_house_thumbs"
 
     # Core Auction Policy Constants
     # ⑤ 공시가격알리미 - 전세보증보험 한도 (공시가 × 126%, 10월 기준)
@@ -80,9 +85,25 @@ class Settings:
         "재매각",
     )
 
-    # Server Port
+    # 500세대 이상 중·대단지 아파트 경매 전용 알림 임계값
+    LARGE_APT_MIN_HOUSEHOLDS: int = int(os.getenv("LARGE_APT_MIN_HOUSEHOLDS", "500"))
+
+    # Server Port & Public Dashboard URL
     HOST: str = os.getenv("HOST", "0.0.0.0")
     PORT: int = int(os.getenv("PORT", "8080"))
+    DASHBOARD_BASE_URL: str = os.getenv("DASHBOARD_BASE_URL", "").strip().rstrip("/")
+
+    # External Target & Reference Base URLs (loaded from ~/.env or project .env)
+    COURTAUCTION_BASE_URL: str = os.getenv("COURTAUCTION_BASE_URL", "").strip().rstrip("/")
+    DISCO_BASE_URL: str = os.getenv("DISCO_BASE_URL", "").strip().rstrip("/")
+    MOLIT_RT_BASE_URL: str = os.getenv("MOLIT_RT_BASE_URL", "").strip().rstrip("/")
+    MOLIT_API_BASE_URL: str = os.getenv("MOLIT_API_BASE_URL", "").strip().rstrip("/")
+    ASIL_BASE_URL: str = os.getenv("ASIL_BASE_URL", "").strip().rstrip("/")
+    BDSPLANET_BASE_URL: str = os.getenv("BDSPLANET_BASE_URL", "").strip().rstrip("/")
+    REALTYPRICE_BASE_URL: str = os.getenv("REALTYPRICE_BASE_URL", "").strip().rstrip("/")
+    NAVER_LAND_BASE_URL: str = os.getenv("NAVER_LAND_BASE_URL", "").strip().rstrip("/")
+    NAVER_LAND_MOBILE_BASE_URL: str = os.getenv("NAVER_LAND_MOBILE_BASE_URL", "").strip().rstrip("/")
+    NAVER_SEARCH_BASE_URL: str = os.getenv("NAVER_SEARCH_BASE_URL", "").strip().rstrip("/")
 
     @property
     def active_telegram_token(self) -> str:

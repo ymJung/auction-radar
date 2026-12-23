@@ -11,8 +11,10 @@ from app.database import (
 )
 from app.scrapers.pipeline import run_scraping_and_analysis_pipeline
 from app.telegram_notifier import (
+    send_large_apartment_auction_alert,
     send_telegram_report,
     send_watchlist_new_items_alert,
+    send_weekly_failed_searched_cases_alert,
 )
 
 LOG_PATH = Path(__file__).resolve().parent.parent / "logs" / "weekly_cron.log"
@@ -34,6 +36,14 @@ async def run_daily_scrape_and_screen_batch(
 
     props, history = run_scraping_and_analysis_pipeline()
     save_pipeline_results(props, history)
+    live_collect_res = None
+    if enable_network:
+        try:
+            from app.scrapers.live_auction_collector import collect_live_residential_auctions
+
+            live_collect_res = collect_live_residential_auctions(min_failed_count=1)
+        except Exception as exc:
+            live_collect_res = {"ok": False, "error": str(exc)}
     all_synced = reverify_and_sync_all_stored_properties(enable_network=enable_network)
     sync_searched_cases_auction_status(enable_network=enable_network)
 
@@ -59,16 +69,32 @@ async def run_daily_scrape_and_screen_batch(
             "formatted_text": "",
         }
 
+    if send_alert:
+        large_apt_alert_res = await send_large_apartment_auction_alert(
+            only_unnotified=True,
+            mark_notified=True,
+            include_share_auction=False,
+        )
+    else:
+        large_apt_alert_res = {
+            "ok": True,
+            "skipped": True,
+            "matched_count": 0,
+            "formatted_text": "",
+        }
+
     return {
         "timestamp": now_str,
         "trigger_source": trigger_source,
         "scraped_count": len(all_synced),
+        "live_collect": live_collect_res,
         "safe_count": watchlist_sync["safe_count"],
         "new_count": watchlist_sync["new_count"],
         "updated_count": watchlist_sync["updated_count"],
         "closed_count": watchlist_sync["closed_count"],
         "new_items": [item.model_dump() for item in new_items],
         "watchlist_alert": alert_res,
+        "large_apt_alert": large_apt_alert_res,
     }
 
 
@@ -82,6 +108,13 @@ async def run_weekly_scrape_and_notify(trigger_source: str = "cron") -> dict:
 
     props, history = run_scraping_and_analysis_pipeline()
     save_pipeline_results(props, history)
+    live_collect_res = None
+    try:
+        from app.scrapers.live_auction_collector import collect_live_residential_auctions
+
+        live_collect_res = collect_live_residential_auctions(min_failed_count=1)
+    except Exception as exc:
+        live_collect_res = {"ok": False, "error": str(exc)}
     all_synced = reverify_and_sync_all_stored_properties(enable_network=True)
     sync_searched_cases_auction_status(enable_network=True)
     watchlist_sync = screen_and_sync_watchlist_pool(all_synced)
@@ -93,11 +126,26 @@ async def run_weekly_scrape_and_notify(trigger_source: str = "cron") -> dict:
     if watchlist_sync["new_items"]:
         watchlist_alert_res = await send_watchlist_new_items_alert(watchlist_sync["new_items"])
 
+    # 내가 조회했던 사건 중 이번 주 새롭게(또는 추가로) 유찰된 매물들을 모아서 텔레그램 알림 발송
+    failed_searched_alert_res = await send_weekly_failed_searched_cases_alert(
+        only_newly_failed=True,
+        only_unnotified=True,
+        mark_notified=True,
+    )
+
+    # 500세대 이상 대단지 아파트 경매 전용 알림 (신규 또는 추가 유찰 물건만 중복 없이 발송)
+    large_apt_alert_res = await send_large_apartment_auction_alert(
+        only_unnotified=True,
+        mark_notified=True,
+        include_share_auction=False,
+    )
+
     log_line = (
         f"[{now_str}] source={trigger_source} | scraped={len(props)} | "
         f"attractive={len(attractive)} | safe_pool={watchlist_sync['safe_count']} "
-        f"(new={watchlist_sync['new_count']}) | history={len(history)} | "
-        f"telegram_ok={tg_res.get('ok')} | msg_ids={tg_res.get('message_ids')}\n"
+        f"(new={watchlist_sync['new_count']}) | newly_failed_searched={failed_searched_alert_res.get('failed_count', 0)} | "
+        f"large_apt_notified={large_apt_alert_res.get('matched_count', 0)} | "
+        f"history={len(history)} | telegram_ok={tg_res.get('ok')} | msg_ids={tg_res.get('message_ids')}\n"
     )
     with open(LOG_PATH, "a", encoding="utf-8") as f:
         f.write(log_line)
@@ -115,6 +163,8 @@ async def run_weekly_scrape_and_notify(trigger_source: str = "cron") -> dict:
         },
         "telegram": tg_res,
         "watchlist_alert": watchlist_alert_res,
+        "failed_searched_alert": failed_searched_alert_res,
+        "large_apt_alert": large_apt_alert_res,
     }
 
 

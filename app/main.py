@@ -1,8 +1,10 @@
 from datetime import date
 from pathlib import Path
+import re
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
@@ -11,6 +13,7 @@ from app.analyzer import (
     FUNDING_STRATEGY_CATALOG,
     build_ai_discussion_text,
     build_bulk_ai_discussion_text,
+    build_country_house_ai_discussion_text,
     evaluate_funding_strategies,
     parse_strategy_list,
     simulate_bid_for_property,
@@ -18,12 +21,18 @@ from app.analyzer import (
 )
 from app.config import settings
 from app.database import (
+    count_country_houses,
     ensure_seeded,
+    get_country_house,
     get_or_analyze_property_by_case_no,
     get_watchlist_pool_item,
     load_all_properties,
     load_case_search_history,
+    load_country_houses,
+    load_failed_searched_cases,
+    load_large_apartment_auctions,
     load_property_by_case_no,
+    load_property_coords_map,
     load_watchlist_pool,
     load_winning_history,
     load_winning_record_by_case_no,
@@ -32,12 +41,17 @@ from app.database import (
     save_pipeline_results,
     screen_and_sync_watchlist_pool,
     sync_searched_cases_auction_status,
+    update_country_house_coords,
+    update_country_house_manual,
+    update_property_coords,
     update_searched_case_outcome,
     update_watchlist_pool_status,
+    upsert_country_houses_bulk,
 )
 from app.models import (
     AuctionProperty,
     CaseSearchHistoryRecord,
+    CountryHouseAuction,
     WatchlistPoolItem,
     WinningBidRecord,
 )
@@ -45,6 +59,11 @@ from app.screener import (
     SafePropertyScreener,
     ScreeningConfig,
     format_watchlist_alert_message,
+    is_auction_closed_or_expired,
+)
+from app.scrapers.country_house_pipeline import (
+    enrich_country_house_detail,
+    run_country_house_sync_pipeline,
 )
 from app.scrapers.parsers import normalize_case_no
 from app.scrapers.pipeline import (
@@ -57,12 +76,19 @@ from apscheduler.triggers.cron import CronTrigger
 from app.telegram_notifier import (
     bot_poller,
     format_eok_man,
+    format_failed_searched_cases_message,
+    format_large_apartment_alert_message,
+    send_large_apartment_auction_alert,
     send_telegram_case_analysis,
     send_telegram_report,
     send_telegram_summary_table,
     send_watchlist_new_items_alert,
+    send_weekly_failed_searched_cases_alert,
 )
-from app.weekly_job import run_weekly_scrape_and_notify
+from app.weekly_job import (
+    run_daily_scrape_and_screen_batch,
+    run_weekly_scrape_and_notify,
+)
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
@@ -72,9 +98,33 @@ app = FastAPI(
 
 scheduler = AsyncIOScheduler()
 
+def clean_address_for_kakao(address: Optional[str]) -> str:
+    """경매 소재지 주소에서 동/층/호수 등 세부 표기를 정리해 카카오맵 검색/지오코딩용 주소를 반환합니다."""
+    raw = (address or "").strip()
+    if not raw:
+        return ""
+    cleaned = re.sub(
+        r"\s*,?\s+(?:제?\d+동|제?[A-Za-z]동|제?지하\d*층|제?\d+층|제?\d+호)(?:\s|$|-|\d).*$",
+        "",
+        raw,
+    )
+    cleaned = re.sub(r"\s+도로명\s+.*$", "", cleaned)
+    cleaned = re.sub(r"\s*\(?외\s*\d+필지\)?.*$", "", cleaned)
+    return cleaned.strip() or raw
+
+
+def format_kakao_map_url(address: Optional[str]) -> str:
+    """경매 소재지 주소에서 동/층/호수 등 세부 표기를 정리해 카카오맵 검색 URL을 생성합니다."""
+    query = clean_address_for_kakao(address)
+    if not query:
+        return ""
+    return f"https://map.kakao.com/?q={quote(query)}"
+
+
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 templates.env.filters["eok_man"] = format_eok_man
+templates.env.filters["kakao_map_url"] = format_kakao_map_url
 
 
 class BidSimulationRequest(BaseModel):
@@ -96,6 +146,7 @@ class CaseAnalyzeRequest(BaseModel):
     occupant_type: Optional[str] = None
     has_tenant: Optional[bool] = None
     has_rights_defect: Optional[bool] = None
+    is_share_auction: Optional[bool] = None
     unpaid_mgmt_fee: Optional[int] = None
     is_redev_zone: Optional[bool] = None
     built_year: Optional[int] = None
@@ -141,7 +192,17 @@ class SearchedCaseOutcomeUpdateRequest(BaseModel):
     min_bid_price: Optional[int] = None
     failed_count: Optional[int] = None
     auction_date: Optional[str] = None
+    last_failed_date: Optional[str] = None
     outcome_note: Optional[str] = None
+
+
+async def _scheduled_daily_auction_status_sync() -> None:
+    """매일 17:30 대법원 법원경매정보 공식 API로 낙찰·종료·유찰·차기 매각기일 및 관심풀 상태를 자동 동기화합니다."""
+    try:
+        await asyncio.to_thread(sync_searched_cases_auction_status, None, None, True)
+        await asyncio.to_thread(screen_and_sync_watchlist_pool)
+    except Exception:
+        pass
 
 
 @app.on_event("startup")
@@ -156,17 +217,53 @@ async def startup_event() -> None:
             replace_existing=True,
             kwargs={"trigger_source": "apscheduler_weekly"},
         )
+        scheduler.add_job(
+            run_daily_scrape_and_screen_batch,
+            CronTrigger(hour=9, minute=10),
+            id="daily_large_apt_auction_alert",
+            replace_existing=True,
+            kwargs={
+                "send_alert": True,
+                "trigger_source": "apscheduler_daily_large_apt",
+                "enable_network": True,
+            },
+        )
+        scheduler.add_job(
+            _scheduled_daily_auction_status_sync,
+            CronTrigger(hour=17, minute=30),
+            id="daily_auction_outcome_sync",
+            replace_existing=True,
+        )
+        scheduler.add_job(
+            _scheduled_country_house_silent_sync,
+            CronTrigger(day_of_week="sun", hour=4, minute=0),
+            id="weekly_country_house_silent_sync",
+            replace_existing=True,
+        )
         scheduler.start()
 
 
 @app.get("/api/cron/status")
 async def get_cron_status() -> Dict[str, Any]:
     job = scheduler.get_job("weekly_auction_scrape_notify")
+    daily_job = scheduler.get_job("daily_large_apt_auction_alert")
+    outcome_job = scheduler.get_job("daily_auction_outcome_sync")
     return {
         "scheduler_running": scheduler.running,
         "job_id": job.id if job else None,
         "cron_expression": "0 9 * * 1 (매주 월요일 09:00)",
         "next_run_time": str(job.next_run_time) if job else None,
+        "daily_large_apt_job": {
+            "job_id": daily_job.id if daily_job else None,
+            "cron_expression": "10 9 * * * (매일 09:10 · 대법원 상태 동기화 + 500세대+ 아파트 알림)",
+            "next_run_time": str(daily_job.next_run_time) if daily_job else None,
+            "min_households": settings.LARGE_APT_MIN_HOUSEHOLDS,
+        },
+        "daily_outcome_sync_job": {
+            "job_id": outcome_job.id if outcome_job else None,
+            "cron_expression": "30 17 * * * (매일 17:30 · 대법원 당일 개찰 낙찰/유찰/종료 자동 동기화)",
+            "next_run_time": str(outcome_job.next_run_time) if outcome_job else None,
+        },
     }
 
 
@@ -186,6 +283,12 @@ def build_summary_rows(
     seen_cases: set[str] = set()
 
     for p in all_props:
+        is_share_excl = bool(
+            p.is_share_sale or p.is_share_auction or p.filter_status == "EXCLUDED_SHARE_SALE"
+        )
+        if is_share_excl:
+            # 지분매각(EXCLUDED_SHARE_SALE) 원천 제외: 추천/요약 리스트에 포함하지 않음
+            continue
         norm_c = normalize_case_no(p.case_no)
         seen_cases.add(norm_c)
         matched_h = history_by_case.get(norm_c)
@@ -279,9 +382,12 @@ async def dashboard(request: Request) -> HTMLResponse:
     rejected_props = [p for p in all_props if not p.is_attractive]
     history = load_winning_history()
     search_history = load_case_search_history()
-    summary_rows = build_summary_rows(all_props, history)
+    failed_search_history = load_failed_searched_cases(only_newly_failed=False)
+    newly_failed_search_history = load_failed_searched_cases(only_newly_failed=True)
     searched_sold_count = sum(1 for s in search_history if s.winning_bid_price or s.current_status == "낙찰")
     searched_active_count = len(search_history) - searched_sold_count
+    searched_failed_count = len(failed_search_history)
+    searched_newly_failed_count = len(newly_failed_search_history)
 
     avg_market_ratio = (
         round(sum(h.winning_bid_ratio_market for h in history) / len(history), 1)
@@ -316,6 +422,38 @@ async def dashboard(request: Request) -> HTMLResponse:
         1 for p in attractive_props if p.official_price.can_zero_gap_invest
     )
     redev_count = sum(1 for p in attractive_props if p.asil.is_redev_zone)
+    large_apt_props = load_large_apartment_auctions(
+        min_households=settings.LARGE_APT_MIN_HOUSEHOLDS,
+        exclude_sold=True,
+        exclude_share_auction=True,
+        only_unnotified=False,
+    )
+
+    today_str = date.today().isoformat()
+    active_non_share_props = [
+        p
+        for p in all_props
+        if not (
+            p.is_share_sale
+            or p.is_share_auction
+            or p.filter_status == "EXCLUDED_SHARE_SALE"
+            or is_auction_closed_or_expired(p.status, p.auction_date, p.winning_bid_price, today_str=today_str)
+        )
+    ]
+    curated_good_count = sum(
+        1 for p in active_non_share_props if p.is_attractive or (not p.has_rights_defect and p.failed_count >= 1)
+    )
+    # 메인 상세화면은 렌더링 속도를 위해 우선순위 상위 45건(매력·활성·주요 검색건)만 풀카드로 렌더링하고 전체 목록은 큐레이션/지도/요약 탭에서 조회
+    main_display_props = sorted(
+        all_props,
+        key=lambda p: (
+            0 if not is_auction_closed_or_expired(p.status, p.auction_date, p.winning_bid_price, today_str=today_str) else 1,
+            0 if (1 <= p.failed_count <= 4 and not p.has_rights_defect) else 1,
+            0 if p.is_attractive else 1,
+            -int(p.attractiveness_score or 0),
+        ),
+    )[:45]
+    summary_rows = build_summary_rows(main_display_props, history)
 
     return templates.TemplateResponse(
         request=request,
@@ -326,11 +464,15 @@ async def dashboard(request: Request) -> HTMLResponse:
             "Expires": "0",
         },
         context={
-            "all_props": all_props,
+            "kakao_js_key": settings.KAKAO_JS_KEY,
+            "all_props": main_display_props,
             "attractive_props": attractive_props,
             "rejected_props": rejected_props,
+            "large_apt_props": large_apt_props,
             "history": history,
             "search_history": search_history,
+            "failed_search_history": failed_search_history,
+            "newly_failed_search_history": newly_failed_search_history,
             "summary_rows": summary_rows,
             "stats": {
                 "total_count": len(all_props),
@@ -338,10 +480,17 @@ async def dashboard(request: Request) -> HTMLResponse:
                 "rejected_count": len(rejected_props),
                 "zero_gap_count": zero_gap_count,
                 "redev_count": redev_count,
+                "large_apt_count": len(large_apt_props),
+                "large_apt_min_households": settings.LARGE_APT_MIN_HOUSEHOLDS,
+                "country_house_count": count_country_houses(),
+                "curated_good_count": curated_good_count,
+                "map_property_count": len(active_non_share_props),
                 "history_count": len(history),
                 "search_history_count": len(search_history),
                 "searched_sold_count": searched_sold_count,
                 "searched_active_count": searched_active_count,
+                "searched_failed_count": searched_failed_count,
+                "searched_newly_failed_count": searched_newly_failed_count,
                 "summary_count": len(summary_rows),
                 "avg_market_ratio": avg_market_ratio,
                 "avg_appraisal_ratio": avg_appraisal_ratio,
@@ -516,6 +665,7 @@ async def analyze_case_endpoint(payload: CaseAnalyzeRequest) -> Dict[str, Any]:
         "occupant_type": payload.occupant_type,
         "has_tenant": payload.has_tenant,
         "has_rights_defect": payload.has_rights_defect,
+        "is_share_auction": payload.is_share_auction,
         "unpaid_mgmt_fee": payload.unpaid_mgmt_fee,
         "is_redev_zone": payload.is_redev_zone,
         "built_year": payload.built_year,
@@ -568,14 +718,67 @@ async def get_case_search_history() -> Dict[str, Any]:
     """
     ensure_seeded()
     records = load_case_search_history()
+    failed_records = load_failed_searched_cases(only_newly_failed=False)
+    newly_failed_records = load_failed_searched_cases(only_newly_failed=True)
     sold_cnt = sum(1 for r in records if r.winning_bid_price or r.current_status == "낙찰")
     return {
         "ok": True,
         "count": len(records),
         "sold_count": sold_cnt,
         "active_count": len(records) - sold_cnt,
+        "failed_count": len(failed_records),
+        "newly_failed_count": len(newly_failed_records),
         "items": [r.model_dump() for r in records],
     }
+
+
+@app.get("/api/search-history/failed")
+async def get_failed_case_search_history(
+    only_newly_failed: bool = Query(
+        default=False,
+        description="True이면 조회 이후 추가/신규 유찰된 사건만 필터링",
+    ),
+) -> Dict[str, Any]:
+    """
+    내가 조회했던 경매 사건 중 유찰된 매물만 모아서 최근 유찰일자(last_failed_date) 순으로 반환합니다.
+    """
+    ensure_seeded()
+    records = load_failed_searched_cases(only_newly_failed=only_newly_failed)
+    alert_text = format_failed_searched_cases_message(
+        records,
+        is_weekly_new_alert=only_newly_failed,
+    )
+    return {
+        "ok": True,
+        "count": len(records),
+        "only_newly_failed": only_newly_failed,
+        "formatted_alert_text": alert_text,
+        "items": [r.model_dump() for r in records],
+    }
+
+
+@app.post("/api/telegram/send-failed-searched")
+async def trigger_telegram_failed_searched_cases_alert(
+    only_newly_failed: bool = Query(
+        default=False,
+        description="True이면 신규/추가 유찰된 조회 사건만, False이면 유찰된 조회 사건 전체를 텔레그램으로 전송",
+    ),
+) -> Dict[str, Any]:
+    """
+    내가 조회했던 경매 사건 중 유찰된(또는 새롭게 유찰된) 매물 요약 리스트를 즉시 텔레그램으로 전송합니다.
+    """
+    ensure_seeded()
+    result = await send_weekly_failed_searched_cases_alert(
+        only_newly_failed=only_newly_failed,
+        only_unnotified=False,
+        mark_notified=True,
+    )
+    if not result.get("ok"):
+        raise HTTPException(
+            status_code=500,
+            detail=result.get("error", "유찰된 조회 사건 텔레그램 전송 실패"),
+        )
+    return result
 
 
 @app.post("/api/search-history/sync")
@@ -624,6 +827,7 @@ async def update_searched_case_outcome_endpoint(
         min_bid_price=payload.min_bid_price,
         failed_count=payload.failed_count,
         auction_date=payload.auction_date,
+        last_failed_date=payload.last_failed_date,
         outcome_note=payload.outcome_note,
     )
     return {
@@ -781,6 +985,102 @@ async def update_watchlist_item_status_endpoint(
     }
 
 
+@app.get("/api/alerts/large-apartments")
+async def get_large_apartment_auctions_endpoint(
+    min_households: int = Query(
+        default=settings.LARGE_APT_MIN_HOUSEHOLDS,
+        ge=1,
+        description="최소 세대수 기준 (기본 500세대)",
+    ),
+    include_share_auction: bool = Query(
+        default=False,
+        description="True이면 지분매각(공유지분) 매물도 포함, False(기본)이면 제외",
+    ),
+    only_unnotified: bool = Query(
+        default=False,
+        description="True이면 아직 미발송 또는 추가 유찰된 매물만 반환",
+    ),
+) -> Dict[str, Any]:
+    """
+    500세대 이상(또는 지정 세대수 이상) 대단지 아파트 경매 물건만 필터링하여 반환합니다.
+    """
+    ensure_seeded()
+    props = load_large_apartment_auctions(
+        min_households=min_households,
+        exclude_sold=True,
+        exclude_share_auction=not include_share_auction,
+        only_unnotified=only_unnotified,
+    )
+    formatted_text = format_large_apartment_alert_message(
+        props,
+        min_households=min_households,
+        is_new_only=only_unnotified,
+    )
+    return {
+        "ok": True,
+        "min_households": min_households,
+        "include_share_auction": include_share_auction,
+        "only_unnotified": only_unnotified,
+        "count": len(props),
+        "formatted_alert_text": formatted_text,
+        "items": [
+            {
+                "case_no": p.case_no,
+                "item_no": p.item_no,
+                "court_name": p.court_name,
+                "address": p.address,
+                "property_type": p.property_type,
+                "household_count": p.bdsplanet.household_count,
+                "exclusive_area_m2": p.exclusive_area_m2,
+                "appraisal_price": p.appraisal_price,
+                "min_bid_price": p.min_bid_price,
+                "failed_count": p.failed_count,
+                "auction_date": p.auction_date,
+                "status": p.status,
+                "is_attractive": p.is_attractive,
+                "is_share_auction": p.is_share_auction,
+                "optimal_bid": p.recommendation.optimal_bid if p.recommendation else None,
+                "conservative_bid": p.recommendation.conservative_bid if p.recommendation else None,
+            }
+            for p in props
+        ],
+    }
+
+
+@app.post("/api/alerts/large-apartments/send")
+async def send_large_apartment_auctions_alert_endpoint(
+    min_households: int = Query(
+        default=settings.LARGE_APT_MIN_HOUSEHOLDS,
+        ge=1,
+        description="최소 세대수 기준 (기본 500세대)",
+    ),
+    only_unnotified: bool = Query(
+        default=False,
+        description="False(수동 발송 기본값)이면 진행 중인 500세대+ 아파트 전체, True이면 신규/추가유찰만 발송",
+    ),
+    include_share_auction: bool = Query(
+        default=False,
+        description="True이면 지분매각 포함, False(기본)이면 제외",
+    ),
+) -> Dict[str, Any]:
+    """
+    500세대 이상 대단지 아파트 경매 전용 텔레그램 알림을 즉시 발송합니다.
+    """
+    ensure_seeded()
+    result = await send_large_apartment_auction_alert(
+        min_households=min_households,
+        only_unnotified=only_unnotified,
+        mark_notified=True,
+        include_share_auction=include_share_auction,
+    )
+    if not result.get("ok"):
+        raise HTTPException(
+            status_code=500,
+            detail=result.get("error", "500세대+ 아파트 전용 알림 발송 실패"),
+        )
+    return result
+
+
 @app.post("/api/telegram/send")
 async def trigger_telegram_notification(request: Request) -> Dict[str, Any]:
     ensure_seeded()
@@ -876,4 +1176,693 @@ async def add_winning_bid_record(payload: NewWinningBidInput) -> Dict[str, Any]:
         "gap_1st_to_2nd_price": saved_rec.gap_1st_to_2nd_price if saved_rec else 0,
         "recalculated_properties": len(updated_props),
     }
+
+
+# ==============================================================================
+# 서울·경기 전원주택/단독주택 경매 전용 API (텔레그램 자동전송 제외)
+# ==============================================================================
+
+_country_house_sync_state: Dict[str, Any] = {
+    "running": False,
+    "started_at": None,
+    "finished_at": None,
+    "last_message": "대기 중",
+    "last_result": None,
+}
+_country_house_sync_lock = asyncio.Lock()
+
+
+class CountryHouseSyncRequest(BaseModel):
+    sido: Optional[str] = None  # "서울" | "경기" | None(전체)
+    max_pages_per_sido: int = 30
+    enrich_limit: int = 20
+    skip_list_fetch: bool = False
+
+
+class CountryHouseGeocodeItem(BaseModel):
+    court_code: str
+    case_no: str
+    item_no: int = 1
+    lat: float
+    lng: float
+
+
+class CountryHouseGeocodeBatchRequest(BaseModel):
+    items: List[CountryHouseGeocodeItem]
+
+
+class CountryHouseManualUpdateRequest(BaseModel):
+    item_no: int = 1
+    built_year: Optional[int] = None
+    approval_date: Optional[str] = None
+    structure_type: Optional[str] = None
+    house_category: Optional[str] = None
+    user_memo: Optional[str] = None
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+
+
+def _serialize_country_house(item: CountryHouseAuction) -> Dict[str, Any]:
+    data = item.model_dump()
+    data["building_pyeong"] = item.building_pyeong
+    data["land_pyeong"] = item.land_pyeong
+    data["residential_land_pyeong"] = item.residential_land_pyeong
+    data["min_bid_ratio_pct"] = item.min_bid_ratio_pct
+    data["thumbnail_url"] = (
+        f"/api/country-houses/thumb/{item.thumbnail_file}" if item.thumbnail_file else None
+    )
+    return data
+
+
+async def _run_country_house_sync_background(req: CountryHouseSyncRequest) -> None:
+    from datetime import datetime as _dt, timezone as _tz
+
+    async with _country_house_sync_lock:
+        _country_house_sync_state["running"] = True
+        _country_house_sync_state["started_at"] = _dt.now(_tz.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        _country_house_sync_state["finished_at"] = None
+        _country_house_sync_state["last_message"] = "법원경매 수집 파이프라인 시작..."
+        try:
+            def _on_progress(msg: str) -> None:
+                _country_house_sync_state["last_message"] = msg
+
+            res = await asyncio.to_thread(
+                run_country_house_sync_pipeline,
+                sido_filter=req.sido,
+                max_pages_per_sido=req.max_pages_per_sido,
+                enrich_limit=req.enrich_limit,
+                skip_list_fetch=req.skip_list_fetch,
+                progress_cb=_on_progress,
+            )
+            _country_house_sync_state["last_result"] = res
+            _country_house_sync_state["last_message"] = (
+                f"완료 · 총 {res.get('total_in_db', 0)}건 "
+                f"(신규 {res.get('upsert_stats', {}).get('inserted', 0)}, "
+                f"갱신 {res.get('upsert_stats', {}).get('updated', 0)}, "
+                f"상세보강 {res.get('enriched_count', 0)})"
+                if res.get("ok")
+                else f"중단: {res.get('warning', '오류')}"
+            )
+        except Exception as exc:
+            _country_house_sync_state["last_result"] = {"ok": False, "error": str(exc)}
+            _country_house_sync_state["last_message"] = f"오류: {exc}"
+        finally:
+            _country_house_sync_state["running"] = False
+            _country_house_sync_state["finished_at"] = _dt.now(_tz.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+async def _scheduled_country_house_silent_sync() -> None:
+    """매주 일요일 04:00 전원주택 경매 자동 갱신 (텔레그램 알림 미발송)."""
+    if _country_house_sync_state["running"]:
+        return
+    await _run_country_house_sync_background(
+        CountryHouseSyncRequest(sido=None, max_pages_per_sido=30, enrich_limit=30, skip_list_fetch=False)
+    )
+
+
+@app.get("/api/country-houses")
+async def get_country_houses_endpoint(
+    sido: Optional[str] = Query(default=None, description="시도 필터 (all / 서울 / 경기)"),
+    sigungu: Optional[str] = Query(default=None, description="시군구 필터"),
+    category: Optional[str] = Query(default=None, description="분류 필터 (all / 전원주택 / 타운하우스 / 단독주택 / 농가·기타주택)"),
+    max_age_years: Optional[int] = Query(default=None, ge=0, description="최대 건물 경과 연수"),
+    min_building_pyeong: Optional[float] = Query(default=None, ge=0, description="최소 건물 평수"),
+    min_land_pyeong: Optional[float] = Query(default=None, ge=0, description="최소 대지/토지 평수"),
+    max_price: Optional[int] = Query(default=None, ge=0, description="최대 최저매각가격(원)"),
+    exclude_share: bool = Query(default=False, description="지분매각 제외 여부"),
+    only_detail_fetched: bool = Query(default=False, description="상세정보 보강 완료 건만"),
+    q: Optional[str] = Query(default=None, description="주소/사건번호/구조/메모 검색어"),
+    sort_by: str = Query(
+        default="country_first",
+        description="정렬 (country_first / newest_built / auction_date / price_asc / price_desc / land_desc / building_desc / failed_desc)",
+    ),
+) -> Dict[str, Any]:
+    all_items = load_country_houses()
+    filtered = load_country_houses(
+        sido=sido,
+        sigungu=sigungu,
+        category=category,
+        max_age_years=max_age_years,
+        min_building_pyeong=min_building_pyeong,
+        min_land_pyeong=min_land_pyeong,
+        max_price=max_price,
+        exclude_share=exclude_share,
+        only_detail_fetched=only_detail_fetched,
+        search_query=q,
+        sort_by=sort_by,
+    )
+
+    sigungu_by_sido: Dict[str, set[str]] = {"서울": set(), "경기": set()}
+    for it in all_items:
+        if "서울" in it.sido and it.sigungu:
+            sigungu_by_sido["서울"].add(it.sigungu)
+        elif "경기" in it.sido and it.sigungu:
+            sigungu_by_sido["경기"].add(it.sigungu)
+
+    return {
+        "ok": True,
+        "count": len(filtered),
+        "total_count": len(all_items),
+        "summary": {
+            "total": len(all_items),
+            "filtered": len(filtered),
+            "country": sum(1 for x in all_items if x.house_category == "전원주택"),
+            "townhouse": sum(1 for x in all_items if x.house_category == "타운하우스"),
+            "detached": sum(1 for x in all_items if x.house_category == "단독주택"),
+            "rural_other": sum(1 for x in all_items if x.house_category == "농가·기타주택"),
+            "seoul": sum(1 for x in all_items if "서울" in x.sido),
+            "gyeonggi": sum(1 for x in all_items if "경기" in x.sido),
+            "detail_fetched": sum(1 for x in all_items if x.detail_fetched),
+            "geocoded": sum(1 for x in all_items if x.lat is not None and x.lng is not None),
+            "non_share": sum(1 for x in all_items if not x.is_share_auction),
+        },
+        "sigungu_options": {
+            "서울": sorted(sigungu_by_sido["서울"]),
+            "경기": sorted(sigungu_by_sido["경기"]),
+        },
+        "sync_state": _country_house_sync_state,
+        "items": [_serialize_country_house(x) for x in filtered],
+    }
+
+
+@app.get("/api/country-houses/sync-status")
+async def get_country_house_sync_status() -> Dict[str, Any]:
+    return {"ok": True, "sync_state": _country_house_sync_state, "total_count": count_country_houses()}
+
+
+@app.post("/api/country-houses/sync")
+async def trigger_country_house_sync(
+    payload: Optional[CountryHouseSyncRequest] = None,
+) -> Dict[str, Any]:
+    """서울·경기 전원주택 경매 수집 파이프라인을 백그라운드로 실행합니다 (텔레그램 미발송)."""
+    if _country_house_sync_state["running"]:
+        return {
+            "ok": True,
+            "already_running": True,
+            "sync_state": _country_house_sync_state,
+        }
+    req = payload or CountryHouseSyncRequest()
+    asyncio.create_task(_run_country_house_sync_background(req))
+    return {
+        "ok": True,
+        "started": True,
+        "sync_state": _country_house_sync_state,
+    }
+
+
+@app.get("/api/country-houses/{court_code}/{case_no}/ai-text")
+async def get_country_house_ai_discussion_text(
+    court_code: str,
+    case_no: str,
+    item_no: int = Query(default=1, ge=1),
+    include_prompt: bool = Query(
+        default=True,
+        description="제미나이 등 생성형 AI 전원주택 전문 토론 프롬프트 포함 여부",
+    ),
+    strategies: Optional[str] = Query(
+        default=None,
+        description="선택된 자금 유동성 전략 ID 목록(콤마 구분)",
+    ),
+    available_cash: Optional[int] = Query(
+        default=None,
+        description="사용자 보유 가용 현금(원)",
+    ),
+) -> Dict[str, Any]:
+    """전원주택/단독주택 경매 물건을 제미나이(Gemini) 등 생성형 AI와 토론하기 좋은 구조화된 텍스트로 반환합니다."""
+    item = get_country_house(court_code, case_no, item_no)
+    if not item:
+        raise HTTPException(status_code=404, detail="해당 전원주택 물건을 찾을 수 없습니다.")
+    text = build_country_house_ai_discussion_text(
+        item=item,
+        include_prompt=include_prompt,
+        strategies=strategies,
+        available_cash=available_cash,
+    )
+    return {
+        "ok": True,
+        "court_code": item.court_code,
+        "case_no": item.case_no,
+        "item_no": item.item_no,
+        "house_category": item.house_category,
+        "address": item.jibun_address or item.road_address,
+        "appraisal_price": item.appraisal_price,
+        "min_bid_price": item.min_bid_price,
+        "detail_fetched": item.detail_fetched,
+        "include_prompt": include_prompt,
+        "char_count": len(text),
+        "text": text,
+    }
+
+
+@app.post("/api/country-houses/{court_code}/{case_no}/enrich")
+async def enrich_single_country_house(
+    court_code: str,
+    case_no: str,
+    item_no: int = Query(default=1, ge=1),
+) -> Dict[str, Any]:
+    """단일 전원주택 물건의 법원경매 상세정보(연식·사진·주위환경·권리)를 즉시 보강합니다."""
+    existing = get_country_house(court_code, case_no, item_no)
+    if not existing:
+        raise HTTPException(status_code=404, detail="해당 전원주택 물건을 찾을 수 없습니다.")
+    updated, ok = await asyncio.to_thread(enrich_country_house_detail, existing, None, True)
+    if ok:
+        upsert_country_houses_bulk([updated])
+        saved = get_country_house(court_code, case_no, item_no) or updated
+        return {"ok": True, "item": _serialize_country_house(saved)}
+    raise HTTPException(status_code=502, detail="법원경매 상세정보 조회에 실패했습니다. 잠시 후 다시 시도해주세요.")
+
+
+@app.post("/api/country-houses/geocode-cache")
+async def cache_country_house_geocodes(payload: CountryHouseGeocodeBatchRequest) -> Dict[str, Any]:
+    """브라우저 카카오맵 지오코더로 얻은 WGS84 좌표를 DB에 캐싱합니다."""
+    saved = 0
+    for it in payload.items[:100]:
+        if 33.0 <= it.lat <= 39.0 and 124.0 <= it.lng <= 132.0:
+            if update_country_house_coords(it.court_code, it.case_no, it.item_no, it.lat, it.lng):
+                saved += 1
+    return {"ok": True, "saved": saved}
+
+
+@app.patch("/api/country-houses/{court_code}/{case_no}")
+async def update_country_house_endpoint(
+    court_code: str,
+    case_no: str,
+    payload: CountryHouseManualUpdateRequest,
+) -> Dict[str, Any]:
+    """연식/사용승인일/주구조/분류/메모/좌표 수동 보정."""
+    updated = update_country_house_manual(
+        court_code=court_code,
+        case_no=case_no,
+        item_no=payload.item_no,
+        built_year=payload.built_year,
+        approval_date=payload.approval_date,
+        structure_type=payload.structure_type,
+        house_category=payload.house_category,
+        user_memo=payload.user_memo,
+        lat=payload.lat,
+        lng=payload.lng,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="해당 전원주택 물건을 찾을 수 없습니다.")
+    return {"ok": True, "item": _serialize_country_house(updated)}
+
+
+@app.get("/api/country-houses/thumb/{filename}")
+async def get_country_house_thumbnail(filename: str) -> FileResponse:
+    """저장된 법원경매 대표 외관 썸네일 이미지를 반환합니다."""
+    safe_name = Path(filename).name
+    if safe_name != filename or not safe_name.lower().endswith((".jpg", ".jpeg", ".png")):
+        raise HTTPException(status_code=400, detail="잘못된 파일명입니다.")
+    fpath = settings.COUNTRY_HOUSE_THUMBS_DIR / safe_name
+    if not fpath.is_file():
+        raise HTTPException(status_code=404, detail="썸네일 파일이 없습니다.")
+    return FileResponse(fpath, media_type="image/jpeg")
+
+
+def _classify_property_type_group(raw_type: str) -> str:
+    """건물/물건 종류를 지도 마커 색상 그룹으로 표준화합니다."""
+    t = (raw_type or "").strip()
+    if "주상복합" in t:
+        return "주상복합"
+    if "아파트" in t:
+        return "아파트"
+    if "오피스텔" in t:
+        return "오피스텔"
+    if any(k in t for k in ("빌라", "다세대", "연립", "도시형")):
+        return "빌라·다세대"
+    if any(k in t for k in ("단독", "다가구", "전원", "타운", "농가")):
+        return "단독·전원주택"
+    if any(k in t for k in ("숙박", "생활형", "레지던스", "호텔", "모텔")):
+        return "숙박·레지던스"
+    if any(k in t for k in ("상가", "근린", "업무", "지식산업", "점포", "공장", "창고")):
+        return "상가·근린"
+    return "토지·기타"
+
+
+@app.get("/api/map/properties")
+async def get_all_map_properties(
+    exclude_share_sale: bool = Query(default=True, description="지분매각(EXCLUDED_SHARE_SALE) 물건 지도 제외 여부"),
+    exclude_closed: bool = Query(default=True, description="낙찰·종료·취하·기일경과 물건 지도 제외 여부"),
+) -> Dict[str, Any]:
+    """전체 경매 매물(auction_properties)을 건물 타입 분류 및 캐시된 지도 좌표와 함께 반환합니다. (기본: 지분매각·종료/낙찰·기일경과 제외)"""
+    props = load_all_properties()
+    coords_map = load_property_coords_map()
+    today_str = date.today().isoformat()
+
+    items: List[Dict[str, Any]] = []
+    type_counts: Dict[str, int] = {}
+    geocoded_count = 0
+    excluded_share_count = 0
+    excluded_closed_count = 0
+
+    for p in props:
+        if exclude_share_sale and (
+            p.is_share_sale
+            or p.is_share_auction
+            or p.filter_status == "EXCLUDED_SHARE_SALE"
+        ):
+            excluded_share_count += 1
+            continue
+        is_closed = is_auction_closed_or_expired(
+            p.status, p.auction_date, p.winning_bid_price, today_str=today_str
+        )
+        if exclude_closed and is_closed:
+            excluded_closed_count += 1
+            continue
+        court_code = p.court_code or ""
+        lat, lng = coords_map.get((court_code, p.case_no, int(p.item_no)), (None, None))
+        if lat is None and lng is None:
+            # court_code 불일치 대비 case_no+item_no fallback 조회
+            for (cc, cn, ino), val in coords_map.items():
+                if cn == p.case_no and ino == int(p.item_no) and val[0] is not None:
+                    lat, lng = val
+                    break
+        if lat is not None and lng is not None:
+            geocoded_count += 1
+
+        type_group = _classify_property_type_group(p.property_type)
+        type_counts[type_group] = type_counts.get(type_group, 0) + 1
+        ratio_pct = round((p.min_bid_price / p.appraisal_price) * 100) if p.appraisal_price > 0 else 0
+        pyeong = round(p.exclusive_area_m2 / 3.3058, 1) if p.exclusive_area_m2 > 0 else 0.0
+
+        items.append(
+            {
+                "court_code": court_code,
+                "court_name": p.court_name,
+                "case_no": p.case_no,
+                "item_no": int(p.item_no),
+                "property_type": p.property_type,
+                "type_group": type_group,
+                "address": p.address,
+                "clean_address": clean_address_for_kakao(p.address),
+                "kakao_map_url": format_kakao_map_url(p.address),
+                "exclusive_area_m2": p.exclusive_area_m2,
+                "pyeong": pyeong,
+                "appraisal_price": p.appraisal_price,
+                "min_bid_price": p.min_bid_price,
+                "min_bid_ratio_pct": ratio_pct,
+                "optimal_bid": p.recommendation.optimal_bid if p.recommendation else 0,
+                "conservative_bid": p.recommendation.conservative_bid if p.recommendation else 0,
+                "estimated_market_value": p.recommendation.estimated_market_value if p.recommendation else 0,
+                "expected_net_profit": p.recommendation.expected_net_profit if p.recommendation else 0,
+                "auction_date": p.auction_date,
+                "failed_count": p.failed_count,
+                "status": p.status,
+                "winning_bid_price": p.winning_bid_price,
+                "is_attractive": p.is_attractive,
+                "attractiveness_score": p.attractiveness_score,
+                "is_share_auction": p.is_share_auction,
+                "is_share_sale": p.is_share_sale,
+                "filter_status": p.filter_status,
+                "has_tenant": p.has_tenant,
+                "has_rights_defect": p.has_rights_defect,
+                "occupant_type": p.occupant_type,
+                "household_count": p.bdsplanet.household_count if p.bdsplanet else 0,
+                "built_year": p.bdsplanet.built_year if p.bdsplanet else 0,
+                "building_age_years": p.bdsplanet.building_age_years if p.bdsplanet else 0,
+                "is_redev_zone": p.asil.is_redev_zone if p.asil else False,
+                "can_zero_gap_invest": p.official_price.can_zero_gap_invest if p.official_price else False,
+                "lat": lat,
+                "lng": lng,
+            }
+        )
+
+    return {
+        "ok": True,
+        "summary": {
+            "total": len(items),
+            "geocoded": geocoded_count,
+            "excluded_share_sale": excluded_share_count,
+            "excluded_closed": excluded_closed_count,
+            "attractive": sum(1 for x in items if x["is_attractive"]),
+            "active": sum(
+                1
+                for x in items
+                if not is_auction_closed_or_expired(
+                    x["status"], x["auction_date"], x["winning_bid_price"], today_str=today_str
+                )
+            ),
+            "type_counts": type_counts,
+        },
+        "items": items,
+    }
+
+
+@app.post("/api/map/sync-status")
+async def sync_map_auction_statuses() -> Dict[str, Any]:
+    """대법원 법원경매정보 공식 API로 전체 매물의 낙찰·종료·유찰·차기 매각기일 상태를 즉시 동기화합니다."""
+    records = await asyncio.to_thread(sync_searched_cases_auction_status, None, None, True)
+    await asyncio.to_thread(screen_and_sync_watchlist_pool)
+    return {
+        "ok": True,
+        "synced_count": len(records),
+        "message": "대법원 공식 경매 상태 동기화 완료 (낙찰·종료·기일경과 자동 제외 반영)",
+    }
+
+
+_live_auction_sync_state: Dict[str, Any] = {
+    "running": False,
+    "started_at": None,
+    "finished_at": None,
+    "last_message": "대기 중",
+    "last_result": None,
+}
+_live_auction_sync_lock = asyncio.Lock()
+
+
+class LiveAuctionSyncRequest(BaseModel):
+    min_failed_count: int = 1
+
+
+async def _run_live_auction_sync_background(min_failed_count: int = 1) -> None:
+    from datetime import datetime as _dt, timezone as _tz
+    from app.scrapers.live_auction_collector import collect_live_residential_auctions
+
+    if _live_auction_sync_lock.locked():
+        return
+    async with _live_auction_sync_lock:
+        _live_auction_sync_state["running"] = True
+        _live_auction_sync_state["started_at"] = _dt.now(_tz.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        _live_auction_sync_state["finished_at"] = None
+        _live_auction_sync_state["last_message"] = "대법원 서울·경기 주거용 경매 목록 수집 시작..."
+
+        def _cb(msg: str) -> None:
+            _live_auction_sync_state["last_message"] = msg
+
+        try:
+            res = await asyncio.to_thread(
+                collect_live_residential_auctions,
+                min_failed_count=min_failed_count,
+                progress_cb=_cb,
+            )
+            _live_auction_sync_state["last_result"] = res
+            _live_auction_sync_state["last_message"] = (
+                f"수집 완료: 신규 {res.get('inserted_new', 0)}건 · 갱신 {res.get('updated_existing', 0)}건 · "
+                f"지분매각 원천제외 {res.get('excluded_share_sale', 0)}건"
+            )
+        except Exception as exc:
+            _live_auction_sync_state["last_result"] = {"ok": False, "error": str(exc)}
+            _live_auction_sync_state["last_message"] = f"수집 오류: {exc}"
+        finally:
+            _live_auction_sync_state["running"] = False
+            _live_auction_sync_state["finished_at"] = _dt.now(_tz.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+@app.post("/api/auctions/sync-live")
+async def trigger_live_auction_sync(
+    req: LiveAuctionSyncRequest = LiveAuctionSyncRequest(),
+) -> Dict[str, Any]:
+    """서울·경기 진행중 주거용 경매(아파트·주상복합·오피스텔·빌라) 실시간 대법원 수집을 백그라운드 실행합니다."""
+    if _live_auction_sync_state["running"]:
+        return {"ok": True, "already_running": True, "sync_state": _live_auction_sync_state}
+    asyncio.create_task(_run_live_auction_sync_background(min_failed_count=max(0, req.min_failed_count)))
+    return {"ok": True, "already_running": False, "sync_state": _live_auction_sync_state}
+
+
+@app.get("/api/auctions/sync-live/status")
+async def get_live_auction_sync_status() -> Dict[str, Any]:
+    return {"ok": True, "sync_state": _live_auction_sync_state}
+
+
+@app.get("/api/curated/properties")
+async def get_curated_good_properties() -> Dict[str, Any]:
+    """
+    ⭐ 추천·유망 매물 큐레이션 탭 전용 API:
+    - 지분매각(EXCLUDED_SHARE_SALE) 및 낙찰·종료·기일경과 물건을 원천 제외하고
+    - 현재 입찰 가능한 서울·경기 활성 매물에 등급(S/A/B), 할인율, D-day, 핵심 매력 태그를 부여해 반환합니다.
+    """
+    props = load_all_properties(attractive_only=False)
+    coords_map = load_property_coords_map()
+    today_dt = date.today()
+    today_str = today_dt.isoformat()
+
+    items: List[Dict[str, Any]] = []
+    counts = {
+        "total": 0,
+        "top_clean": 0,
+        "deep_discount": 0,
+        "zero_gap": 0,
+        "large_apt": 0,
+        "seoul": 0,
+        "gyeonggi": 0,
+        "soon_14d": 0,
+    }
+
+    for p in props:
+        if p.is_share_sale or p.is_share_auction or p.filter_status == "EXCLUDED_SHARE_SALE":
+            continue
+        if is_auction_closed_or_expired(p.status, p.auction_date, p.winning_bid_price, today_str=today_str):
+            continue
+
+        ratio_pct = round((p.min_bid_price / p.appraisal_price) * 100, 1) if p.appraisal_price > 0 else 100.0
+        discount_pct = round(max(0.0, 100.0 - ratio_pct), 1)
+        pyeong = round(p.exclusive_area_m2 / 3.3058, 1) if p.exclusive_area_m2 > 0 else 0.0
+        type_group = _classify_property_type_group(p.property_type)
+        is_seoul = "서울" in (p.address or "")
+        is_gyeonggi = "경기" in (p.address or "")
+        # 초다회 유찰(5회+ 또는 감정가 38% 미만)은 선순위 임차인·유치권·재매각 함정 가능성이 매우 높아 S/A 추천에서 자동 제외
+        is_extreme_trap = (p.failed_count >= 5) or (ratio_pct < 38.0)
+        is_clean = (not p.has_rights_defect) and (not p.has_tenant) and p.assumed_rights_amount == 0 and (not is_extreme_trap)
+        is_deep_discount = (not is_extreme_trap) and (not p.has_rights_defect) and ((ratio_pct <= 66.0) or (2 <= p.failed_count <= 4))
+        hug_126 = int(p.official_price.jeonse_insurance_limit or 0) if p.official_price else 0
+        is_zero_gap = bool(
+            (p.official_price and p.official_price.can_zero_gap_invest)
+            or (is_clean and 0 < p.min_bid_price <= 200_000_000 and hug_126 >= p.min_bid_price)
+        )
+        hh = int(p.bdsplanet.household_count or 0) if p.bdsplanet else 0
+        is_large_apt = ("아파트" in p.property_type or "주상복합" in p.property_type) and hh >= settings.LARGE_APT_MIN_HOUSEHOLDS
+
+        d_day: Optional[int] = None
+        try:
+            if p.auction_date and len(p.auction_date) >= 10:
+                d_day = (date.fromisoformat(p.auction_date[:10]) - today_dt).days
+        except ValueError:
+            d_day = None
+        is_soon_14d = d_day is not None and 0 <= d_day <= 30
+
+        # 종합 큐레이션 등급 (S / A / B / C) — 실전 경매 스윗스팟(1~4회 유찰, 권리 깨끗) 중심 엄선
+        score = int(p.attractiveness_score or 0)
+        is_apt_like = type_group in ("아파트", "주상복합")
+        if is_extreme_trap or p.has_rights_defect:
+            grade = "C"
+        elif is_clean and is_apt_like and (1 <= p.failed_count <= 3) and (48.0 <= ratio_pct <= 82.0) and (p.is_attractive and score >= 80):
+            grade = "S"
+        elif is_clean and (1 <= p.failed_count <= 4) and (40.0 <= ratio_pct <= 84.0) and (score >= 76 or (is_apt_like and score >= 70)):
+            grade = "A"
+        else:
+            grade = "B"
+
+        # 핵심 매력 포인트 태그 생성
+        highlights: List[str] = []
+        if is_extreme_trap:
+            highlights.append(f"⚠️ {p.failed_count}회 초다회유찰 (권리·임차인 정밀확인)")
+        elif p.failed_count >= 2:
+            highlights.append(f"🔥 {p.failed_count}회 유찰 (-{int(round(discount_pct))}%)")
+        elif p.failed_count == 1:
+            highlights.append(f"📉 1회 유찰 (-{int(round(discount_pct))}%)")
+        if is_clean:
+            highlights.append("✅ 권리·비고 깨끗")
+        elif p.has_rights_defect:
+            highlights.append("⚠️ 비고/권리 확인필요")
+        if is_zero_gap:
+            highlights.append("💎 126% 무피·소액")
+        if is_large_apt:
+            highlights.append(f"🏙 {hh:,}세대 대단지")
+        if p.asil and p.asil.is_redev_zone:
+            highlights.append("🚧 재개발구역")
+        if is_soon_14d and d_day is not None:
+            highlights.append(f"⏰ D-{d_day}")
+
+        lat, lng = coords_map.get((p.court_code or "", p.case_no, int(p.item_no)), (None, None))
+        counts["total"] += 1
+        if grade in ("S", "A"):
+            counts["top_clean"] += 1
+        if is_deep_discount:
+            counts["deep_discount"] += 1
+        if is_zero_gap:
+            counts["zero_gap"] += 1
+        if is_large_apt:
+            counts["large_apt"] += 1
+        if is_seoul:
+            counts["seoul"] += 1
+        if is_gyeonggi:
+            counts["gyeonggi"] += 1
+        if is_soon_14d:
+            counts["soon_14d"] += 1
+
+        items.append(
+            {
+                "court_code": p.court_code,
+                "court_name": p.court_name,
+                "case_no": p.case_no,
+                "item_no": int(p.item_no),
+                "property_type": p.property_type,
+                "type_group": type_group,
+                "address": p.address,
+                "clean_address": clean_address_for_kakao(p.address),
+                "kakao_map_url": format_kakao_map_url(p.address),
+                "exclusive_area_m2": p.exclusive_area_m2,
+                "pyeong": pyeong,
+                "appraisal_price": p.appraisal_price,
+                "min_bid_price": p.min_bid_price,
+                "min_bid_ratio_pct": ratio_pct,
+                "discount_pct": discount_pct,
+                "optimal_bid": p.recommendation.optimal_bid if p.recommendation else 0,
+                "conservative_bid": p.recommendation.conservative_bid if p.recommendation else 0,
+                "expected_net_profit": p.recommendation.expected_net_profit if p.recommendation else 0,
+                "failed_count": p.failed_count,
+                "auction_date": p.auction_date,
+                "d_day": d_day,
+                "status": p.status,
+                "is_attractive": p.is_attractive,
+                "attractiveness_score": score,
+                "grade": grade,
+                "is_clean": is_clean,
+                "has_rights_defect": p.has_rights_defect,
+                "has_tenant": p.has_tenant,
+                "base_right_info": p.base_right_info,
+                "household_count": hh,
+                "is_large_apt": is_large_apt,
+                "is_deep_discount": is_deep_discount,
+                "is_zero_gap": is_zero_gap,
+                "is_seoul": is_seoul,
+                "is_gyeonggi": is_gyeonggi,
+                "is_soon_14d": is_soon_14d,
+                "highlights": highlights,
+                "lat": lat,
+                "lng": lng,
+            }
+        )
+
+    # 기본 정렬: S/A등급 우선 -> 아파트·주상복합 우선 -> 매력점수 높은순 -> 서울 우선 -> 매각기일 임박순
+    grade_rank = {"S": 0, "A": 1, "B": 2, "C": 3}
+    items.sort(
+        key=lambda x: (
+            grade_rank.get(x["grade"], 9),
+            0 if x["type_group"] in ("아파트", "주상복합") else 1,
+            -x["attractiveness_score"],
+            0 if x["is_seoul"] else 1,
+            x["auction_date"] or "9999-12-31",
+        )
+    )
+
+    return {
+        "ok": True,
+        "counts": counts,
+        "sync_state": _live_auction_sync_state,
+        "items": items,
+    }
+
+
+@app.post("/api/map/properties/geocode-cache")
+async def cache_all_map_property_geocodes(payload: CountryHouseGeocodeBatchRequest) -> Dict[str, Any]:
+    """전체 경매 매물 지도의 브라우저 지오코딩 좌표를 DB에 캐싱합니다."""
+    saved = 0
+    for it in payload.items[:100]:
+        if 33.0 <= it.lat <= 39.0 and 124.0 <= it.lng <= 132.0:
+            if update_property_coords(it.court_code, it.case_no, it.item_no, it.lat, it.lng):
+                saved += 1
+    return {"ok": True, "saved": saved}
+
+
 

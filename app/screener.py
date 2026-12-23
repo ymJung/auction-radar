@@ -1,10 +1,19 @@
 from dataclasses import dataclass, field
+from datetime import date
+import logging
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from app.config import settings
-from app.models import AuctionProperty, ScreeningResult, WatchlistPoolItem
-from app.scrapers.parsers import normalize_case_no, resolve_court_code
+from app.models import (
+    FILTER_STATUS_EXCLUDED_SHARE_SALE,
+    AuctionProperty,
+    ScreeningResult,
+    WatchlistPoolItem,
+)
+from app.scrapers.parsers import CourtAuctionParser, normalize_case_no, resolve_court_code
+
+logger = logging.getLogger(__name__)
 
 
 # 경매 진행상태 중 풀에서 자동으로 'CLOSED'(종료)로 전환해야 하는 상태 키워드
@@ -19,6 +28,8 @@ CLOSED_AUCTION_STATUS_KEYWORDS: Tuple[str, ...] = (
     "각하",
     "정지",
     "종료",
+    "종결",
+    "기일경과",
 )
 
 # 권리분석 또는 점유 텍스트가 불명확하거나 파싱 누락으로 판단되는 보수적 제외 키워드
@@ -125,13 +136,33 @@ def is_closed_auction_status(
     auction_status: str,
     winning_bid_price: Optional[int] = None,
 ) -> bool:
-    """법원 경매 진행상태가 매각(낙찰), 취하, 변경 등으로 종료된 상태인지 판별합니다."""
+    """법원 경매 진행상태가 매각(낙찰), 취하, 변경, 기일경과 등으로 종료된 상태인지 판별합니다."""
     if winning_bid_price is not None and winning_bid_price > 0:
         return True
     st = (auction_status or "").strip()
     if not st:
         return False
     return any(kw in st for kw in CLOSED_AUCTION_STATUS_KEYWORDS)
+
+
+def is_auction_closed_or_expired(
+    auction_status: str,
+    auction_date: Optional[str] = None,
+    winning_bid_price: Optional[int] = None,
+    today_str: Optional[str] = None,
+) -> bool:
+    """
+    경매 물건이 이미 낙찰·종료·취하·정지되었거나, 매각기일이 오늘보다 과거로 지나
+    현재 입찰 가능한 활성 매물이 아닌지 판별합니다.
+    """
+    if is_closed_auction_status(auction_status, winning_bid_price):
+        return True
+    dt = (auction_date or "").strip()[:10]
+    if dt and re.match(r"^\d{4}-\d{2}-\d{2}$", dt):
+        ref_today = today_str or date.today().isoformat()
+        if dt < ref_today:
+            return True
+    return False
 
 
 class SafePropertyScreener:
@@ -154,6 +185,7 @@ class SafePropertyScreener:
         if prop is None:
             return ScreeningResult(
                 is_safe=False,
+                status="REJECTED",
                 safety_score=0,
                 summary_tags=[],
                 rejection_reasons=["매물 데이터 누락 (None)"],
@@ -162,7 +194,65 @@ class SafePropertyScreener:
         data = self._normalize_input(prop)
         rejection_reasons: List[str] = []
 
-        # 0. 필수 필드 및 파싱 이상치 검증 (예외 처리: 보수적 제외)
+        # 0-A. 지분매각(공유지분) 원천 제외 (Hard Filter) — 점수 계산·추천 리스트 진입 전 즉시 차단
+        full_share_text = " ".join(
+            part
+            for part in (
+                data["base_right_info"],
+                data["occupancy_detail"],
+                data["extra_rights_text"],
+                data["share_ratio_note"],
+                data["share_sale_snippet"],
+            )
+            if part
+        )
+        share_info = CourtAuctionParser.analyze_share_sale(
+            text=full_share_text,
+            address=data["address"],
+            property_type=data["property_type"],
+            exclusive_area_m2=data["original_exclusive_area_m2"] or data["exclusive_area_m2"],
+            appraisal_price=data["appraisal_price"],
+            reference_market_value=data["reference_market_price"],
+        )
+        if data["is_share_sale"] or data["is_share_auction"] or share_info["is_share_sale"]:
+            share_desc = (
+                data["share_sale_reason"]
+                or data["share_ratio_note"]
+                or str(share_info["reason"])
+                or "지분매각(공유지분 경매) 물건"
+            )
+            share_snippet = (
+                data["share_sale_snippet"]
+                or str(share_info["snippet"])
+                or full_share_text[:120]
+            )
+            orig_area = data["original_exclusive_area_m2"] or data["exclusive_area_m2"]
+            logger.warning(
+                "[%s] screener excluded case_no=%s item_no=%s original_exclusive_area_m2=%.2f reason=%s snippet=%r",
+                FILTER_STATUS_EXCLUDED_SHARE_SALE,
+                data["case_no"],
+                data["item_no"],
+                orig_area,
+                share_desc,
+                share_snippet,
+            )
+            share_reasons = [
+                f"[{FILTER_STATUS_EXCLUDED_SHARE_SALE}] 지분매각(공유지분) 매물 원천 제외: {share_desc}"
+            ]
+            for sp_kw in self.config.special_right_keywords:
+                if sp_kw in full_share_text:
+                    share_reasons.append(f"매각물건명세서 특수권리 키워드 포함: '{sp_kw}'")
+            return ScreeningResult(
+                is_safe=False,
+                status=FILTER_STATUS_EXCLUDED_SHARE_SALE,
+                is_share_sale=True,
+                share_sale_snippet=share_snippet,
+                safety_score=0,
+                summary_tags=[],
+                rejection_reasons=share_reasons,
+            )
+
+        # 0-B. 필수 필드 및 파싱 이상치 검증 (예외 처리: 보수적 제외)
         if not data["case_no"] or not data["address"] or not data["property_type"]:
             rejection_reasons.append("필수 기본 정보(사건번호/주소/물건유형) 파싱 누락")
         if data["appraisal_price"] <= 0 or data["min_bid_price"] <= 0:
@@ -177,6 +267,7 @@ class SafePropertyScreener:
         if rejection_reasons:
             return ScreeningResult(
                 is_safe=False,
+                status="REJECTED",
                 safety_score=0,
                 summary_tags=[],
                 rejection_reasons=rejection_reasons,
@@ -200,6 +291,7 @@ class SafePropertyScreener:
         if not is_safe:
             return ScreeningResult(
                 is_safe=False,
+                status="REJECTED",
                 safety_score=0,
                 summary_tags=[],
                 rejection_reasons=rejection_reasons,
@@ -314,6 +406,9 @@ class SafePropertyScreener:
                 "property_type": (prop.property_type or "").strip(),
                 "verified_property_type": verified_ptype.strip(),
                 "exclusive_area_m2": float(prop.exclusive_area_m2 or 0.0),
+                "original_exclusive_area_m2": float(
+                    prop.original_exclusive_area_m2 or prop.exclusive_area_m2 or 0.0
+                ),
                 "appraisal_price": int(prop.appraisal_price or 0),
                 "min_bid_price": int(prop.min_bid_price or 0),
                 "failed_count": int(prop.failed_count if prop.failed_count is not None else -1),
@@ -325,6 +420,11 @@ class SafePropertyScreener:
                 "occupant_type": (prop.occupant_type or "").strip(),
                 "occupancy_detail": (prop.occupancy_detail or "").strip(),
                 "has_rights_defect": prop.has_rights_defect,
+                "is_share_auction": bool(prop.is_share_auction or prop.is_share_sale),
+                "is_share_sale": bool(prop.is_share_sale or prop.is_share_auction),
+                "share_ratio_note": (prop.share_ratio_note or "").strip(),
+                "share_sale_reason": (prop.share_sale_reason or prop.share_ratio_note or "").strip(),
+                "share_sale_snippet": (prop.share_sale_snippet or "").strip(),
                 "base_right_info": (prop.base_right_info or "").strip(),
                 "assumed_rights_amount": int(prop.assumed_rights_amount or 0),
                 "unpaid_mgmt_fee": int(prop.unpaid_mgmt_fee or 0),
@@ -370,11 +470,18 @@ class SafePropertyScreener:
             str(prop.get("remarks") or ""),
             str(prop.get("special_rights") or ""),
             str(prop.get("specification_text") or ""),
+            str(prop.get("case_summary") or ""),
+            str(prop.get("item_list_text") or ""),
+            str(prop.get("auction_snippets") or ""),
         ]
 
         assumed_amt = prop.get("assumed_rights_amount")
         if assumed_amt is None:
             assumed_amt = prop.get("senior_tenant_deposit_assumed", 0)
+
+        raw_share_flag = bool(prop.get("is_share_sale", False) or prop.get("is_share_auction", False))
+        exc_area = float(prop.get("exclusive_area_m2") or 0.0)
+        orig_area = float(prop.get("original_exclusive_area_m2") or exc_area or 0.0)
 
         return {
             "case_no": norm_case,
@@ -385,7 +492,8 @@ class SafePropertyScreener:
             "address": str(prop.get("address") or "").strip(),
             "property_type": str(prop.get("property_type") or "").strip(),
             "verified_property_type": verified_ptype.strip(),
-            "exclusive_area_m2": float(prop.get("exclusive_area_m2") or 0.0),
+            "exclusive_area_m2": exc_area,
+            "original_exclusive_area_m2": orig_area,
             "appraisal_price": int(prop.get("appraisal_price") or 0),
             "min_bid_price": int(prop.get("min_bid_price") or 0),
             "failed_count": int(prop["failed_count"]) if prop.get("failed_count") is not None else -1,
@@ -397,6 +505,11 @@ class SafePropertyScreener:
             "occupant_type": str(prop.get("occupant_type") or "").strip(),
             "occupancy_detail": str(prop.get("occupancy_detail") or "").strip(),
             "has_rights_defect": bool(prop.get("has_rights_defect", False)),
+            "is_share_auction": raw_share_flag,
+            "is_share_sale": raw_share_flag,
+            "share_ratio_note": str(prop.get("share_ratio_note") or "").strip(),
+            "share_sale_reason": str(prop.get("share_sale_reason") or prop.get("share_ratio_note") or "").strip(),
+            "share_sale_snippet": str(prop.get("share_sale_snippet") or "").strip(),
             "base_right_info": str(prop.get("base_right_info") or "").strip(),
             "assumed_rights_amount": int(assumed_amt if assumed_amt is not None else -1),
             "unpaid_mgmt_fee": int(prop.get("unpaid_mgmt_fee") or 0),
@@ -576,9 +689,21 @@ class SafePropertyScreener:
                 rejection_reasons.append(
                     f"매각물건명세서 특수권리 키워드 포함: '{sp_kw}'"
                 )
-        # 주소 또는 권리내역에 '지분' 경매 표시가 있는 경우 차단
-        if "지분" in data["address"]:
-            rejection_reasons.append("지분매각(주소 내 지분 표기) 매물 제외")
+
+        # 3-3. 지분매각(공유지분 경매) 다층 감지 차단 (대지지분 오탐 방지 + 시세 괴리·서울 저감정가 감지 포함)
+        from app.scrapers.parsers import CourtAuctionParser
+
+        detected_share, detected_share_note = CourtAuctionParser.detect_share_auction(
+            text=full_rights_text,
+            address=data["address"],
+            property_type=data["property_type"],
+            exclusive_area_m2=data["exclusive_area_m2"],
+            appraisal_price=data["appraisal_price"],
+            reference_market_value=data["reference_market_price"],
+        )
+        if data.get("is_share_auction") or detected_share:
+            share_desc = data.get("share_ratio_note") or detected_share_note or "지분매각(공유지분 경매) 물건"
+            rejection_reasons.append(f"지분매각(공유지분) 매물 제외: {share_desc}")
 
     def _check_eviction_ease(
         self,

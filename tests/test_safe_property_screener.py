@@ -416,3 +416,319 @@ async def test_batch_execution_telegram_alert_and_api_endpoints():
         assert batch_res["safe_count"] >= 2
     finally:
         delete_watchlist_pool_item(test_case, item_no=1)
+
+
+@pytest.mark.asyncio
+async def test_failed_searched_cases_grouping_last_failed_date_and_weekly_telegram_alert():
+    """
+    내가 조회했던 사건 중 유찰 매물 모아보기 · 최근 유찰일자 표시 · 주간 신규 유찰 텔레그램 알림 검증:
+    1) 조회한 사건 중 유찰된 매물만 모아보는 /api/search-history/failed 엔드포인트 및 최근 유찰일자(last_failed_date) 확인
+    2) 웹 대시보드(/) 화면에 '유찰된 조회 매물 모아보기' 섹션(#failed-searched-showcase)과 '최근 유찰일자'가 렌더링되는지 확인
+    3) 새롭게 추가 유찰이 발생했을 때 주간 텔레그램 알림(send_weekly_failed_searched_cases_alert)이 발송되고,
+       발송 후 last_notified_failed_count가 갱신되어 동일 회차 중복 발송이 방지되는지 확인
+    """
+    from app.database import load_failed_searched_cases, sync_searched_cases_auction_status
+    from app.telegram_notifier import (
+        bot_poller,
+        send_weekly_failed_searched_cases_alert,
+    )
+
+    sync_searched_cases_auction_status(enable_network=False)
+    failed_items = load_failed_searched_cases(only_newly_failed=False)
+    assert len(failed_items) >= 3
+    for item in failed_items:
+        assert item.current_failed_count >= 1 or "유찰" in item.current_status
+        assert item.winning_bid_price is None
+        assert item.last_failed_date is not None and len(item.last_failed_date) == 10
+
+    # 2026타경50765 최근 유찰일자(2026-10-19) 및 2025타경2577(물건번호 2) 최근 유찰일자(2026-10-14) 검증
+    failed_map = {(r.case_no, r.item_no): r for r in failed_items}
+    if ("2026타경50765", 1) in failed_map:
+        assert failed_map[("2026타경50765", 1)].last_failed_date == "2026-10-19"
+    if ("2025타경2577", 2) in failed_map:
+        assert failed_map[("2025타경2577", 2)].last_failed_date == "2026-10-14"
+
+    client = TestClient(app)
+    # 1) GET /api/search-history/failed 검증
+    api_resp = client.get("/api/search-history/failed")
+    assert api_resp.status_code == 200
+    api_data = api_resp.json()
+    assert api_data["ok"] is True
+    assert api_data["count"] >= 3
+    assert "최근 유찰일자:" in api_data["formatted_alert_text"]
+
+    # 2) 웹 대시보드 HTML에 유찰 매물 모아보기 보드 및 최근 유찰일자 표시 검증
+    dash_resp = client.get("/")
+    assert dash_resp.status_code == 200
+    html = dash_resp.text
+    assert 'id="failed-searched-showcase"' in html
+    assert 'id="sh-filter-failed"' in html
+    assert 'id="sh-filter-newly_failed"' in html
+    assert "최근 유찰일자:" in html
+
+    # 3) 텔레그램 봇 콜백/명령어 라우팅 검증
+    cb_text, _ = bot_poller.route_callback("menu:failed_searched")
+    assert "내가 조회한 사건 중 유찰 매물 모아보기" in cb_text
+    assert "최근 유찰일자:" in cb_text
+
+    msg_text, _ = bot_poller.route_message_text("/failed")
+    assert "최근 유찰일자:" in msg_text
+
+    # 4) 주간 신규 유찰 텔레그램 알림 발송 Mock 검증
+    with patch("app.telegram_notifier.get_bot2_credentials", return_value=("12345678", "123:MOCK_TOKEN")), \
+         patch("app.telegram_notifier.httpx.AsyncClient") as mock_client_cls:
+        mock_client = AsyncMock()
+        mock_get_resp = MagicMock(status_code=200)
+        mock_get_resp.json.return_value = {"ok": True, "result": {"username": "mock_auction_bot"}}
+        mock_post_resp = MagicMock(status_code=200)
+        mock_post_resp.json.return_value = {"ok": True, "result": {"message_id": 888}}
+        mock_client.get.return_value = mock_get_resp
+        mock_client.post.return_value = mock_post_resp
+        mock_client_cls.return_value.__aenter__.return_value = mock_client
+
+        alert_res = await send_weekly_failed_searched_cases_alert(
+            only_newly_failed=False,
+            only_unnotified=False,
+            mark_notified=False,
+        )
+        assert alert_res["ok"] is True
+        assert alert_res["failed_count"] >= 3
+        assert alert_res["message_id"] == 888
+        assert "최근 유찰일자:" in alert_res["formatted_text"]
+
+
+def test_share_auction_detection_and_prompt_fix():
+    """
+    지분매각(공유지분 경매) 감지 및 AI 프롬프트·자금전략·매력매물 필터링 차단 검증:
+    1) 스니펫/법원문서에 '지분 경매', '지분매각', '2분의 1 지분'이 있을 때 정확히 감지하고,
+       정상 아파트의 '대지지분 45.48㎡'는 오탐하지 않는지 검증
+    2) 전체 시세 대비 감정가가 65% 이하로 현저히 낮거나(1/2 지분 추정), 서울 전용 50㎡ 이상 아파트 감정가가 4억 미만인 경우
+       지분매각 강력 의심으로 감지하여 '싼 급매물'로 오인하지 않는지 검증
+    3) 지분매각 물건은 is_attractive=False, can_zero_gap_invest=False, 모든 정책대출·주담대·전세 전략 eligible=False(한도 0원)로
+       차단되고, AI 토론 프롬프트가 일반 급매물 프롬프트가 아닌 '지분매각 특수물건 리스크/공유자 우선매수/공유물분할소송' 프롬프트로 생성되는지 검증
+    """
+    from app.analyzer import build_ai_discussion_text, evaluate_funding_strategies
+    from app.scrapers.parsers import CourtAuctionParser
+    from app.scrapers.pipeline import analyze_case_on_demand, build_tracked_winning_history
+
+    # 1) 텍스트 기반 지분매각 감지 vs '대지지분' 오탐 방지
+    is_sh1, note1 = CourtAuctionParser.detect_share_auction(
+        text="올림픽선수기자촌 [2025타경52314] 지분 경매 물건이므로 지분 경매 특성상 대출이 불가함 (2분의 1 지분)"
+    )
+    assert is_sh1 is True
+    assert "지분" in note1
+    assert "2분의 1" in note1
+
+    # 정상 아파트의 '대지지분 45.48㎡'는 지분매각으로 오탐되지 않아야 함
+    is_sh_land, _ = CourtAuctionParser.detect_share_auction(
+        text="상도더샵1차 108동 901호 전용면적 85㎡ 대지지분 45.48㎡ 감정가 17억 6,000만원",
+        address="서울특별시 동작구 상도동 521 상도더샵아파트",
+        property_type="아파트",
+        exclusive_area_m2=85.0,
+        appraisal_price=1_760_000_000,
+        reference_market_value=1_850_000_000,
+    )
+    assert is_sh_land is False
+
+    # 2) 시세 괴리(감정가 8억 vs 전체시세 16억 = 50%) 기반 지분매각 강력 의심 감지
+    is_sh_gap, note_gap = CourtAuctionParser.detect_share_auction(
+        text="매각물건명세서: 특이사항 없음",
+        address="서울특별시 송파구 방이동 89 올림픽선수기자촌아파트",
+        property_type="아파트",
+        exclusive_area_m2=83.06,
+        appraisal_price=800_000_000,
+        reference_market_value=1_600_000_000,
+    )
+    assert is_sh_gap is True
+    assert "지분매각" in note_gap
+
+    # 3) 서울 전용 50㎡ 이상 아파트 극단적 저감정가(2.06억 < 4억) 기반 감지
+    is_sh_low, note_low = CourtAuctionParser.detect_share_auction(
+        text="",
+        address="서울특별시 마포구 아현동 730 마포래미안푸르지오",
+        property_type="아파트",
+        exclusive_area_m2=59.99,
+        appraisal_price=206_000_000,
+    )
+    assert is_sh_low is True
+    assert "지분매각" in note_low
+
+    # 4) 파이프라인 + 자금전략 + AI 토론 프롬프트 종단간 검증 (2025타경52314 지분매각 사례)
+    history = build_tracked_winning_history()
+    prop = analyze_case_on_demand(
+        "2025타경52314",
+        history,
+        overrides={
+            "address": "서울특별시 송파구 방이동 89 올림픽선수기자촌아파트",
+            "property_type": "아파트",
+            "exclusive_area_m2": 83.06,
+            "appraisal_price": 1_560_000_000,
+            "min_bid_price": 800_000_000,
+            "auction_snippets": "올림픽선수기자촌 2025타경52314 지분 경매 물건 (2분의 1 지분) 대출 불가",
+        },
+    )
+    assert prop.is_share_auction is True
+    assert prop.is_attractive is False
+    assert prop.has_rights_defect is True
+    assert prop.official_price.can_zero_gap_invest is False
+    assert prop.attractiveness_score <= 30
+    assert any("지분매각" in r for r in prop.rejection_reasons)
+
+    # 자금전략 전부 불가(한도 0원) 판정 확인
+    liq = evaluate_funding_strategies(prop, strategies="all")
+    assert liq["is_share_auction"] is True
+    for s in liq["strategies"]:
+        assert s["eligible"] is False
+        assert s["max_financing"] == 0
+        assert "지분" in s["eligibility_status"] or "공유자" in s["eligibility_status"]
+
+    # AI 토론 프롬프트가 '싼 급매물'이 아닌 지분매각 전용 리스크/소송 프롬프트로 생성되는지 검증
+    ai_text = build_ai_discussion_text(prop, include_prompt=True)
+    assert "지분매각(공유지분) 특수 경매" in ai_text
+    assert "절대 '싼 급매물'로 오판 금지" in ai_text
+    assert "공유자 우선매수신고권" in ai_text
+    assert "공유물분할청구소송" in ai_text
+    assert "부당이득반환청구" in ai_text
+    assert "전세 세팅 가능 여부**: 🚫" in ai_text
+
+    # SafePropertyScreener도 지분매각 물건을 안전 풀에서 즉시 제외해야 함
+    screener = SafePropertyScreener()
+    screen_res = screener.screen(prop)
+    assert screen_res.is_safe is False
+    assert any("지분매각" in r for r in screen_res.rejection_reasons)
+
+
+def test_household_count_extraction_and_verification() -> None:
+    """단지 총 세대수 파싱 및 실증 사전 교차검증 (전입세대/1세대 오탐 배제 및 500세대 경계값 확인)"""
+    from app.scrapers.parsers import BdsPlanetScraper
+
+    # 텍스트 추출
+    assert BdsPlanetScraper.extract_household_count_from_text("관심단지 아파트 1,067세대 2018.03.") == 1067
+    assert BdsPlanetScraper.extract_household_count_from_text("총 9,510세대 대단지 아파트") == 9510
+    assert BdsPlanetScraper.extract_household_count_from_text("전입세대열람 결과 소유자 1세대만 거주") == 0
+    assert BdsPlanetScraper.extract_household_count_from_text("세대주 및 세대원 점유 중") == 0
+
+    # 실증 사전 기반 500세대 경계값 검증
+    assert BdsPlanetScraper.verify_household_count("서울특별시 송파구 가락동 헬리오시티", enable_network=False) == 9510
+    assert BdsPlanetScraper.verify_household_count("서울특별시 강남구 세곡동 525 강남데시앙파크", enable_network=False) == 546
+    assert BdsPlanetScraper.verify_household_count("서울특별시 강남구 수서동 712 수서한아름", enable_network=False) == 498
+    assert BdsPlanetScraper.verify_household_count("서울특별시 은평구 신사동 593-21 장자울아파트", enable_network=False) == 18
+
+
+def test_large_apartment_auction_alert_filter_and_dedup_log() -> None:
+    """500세대 이상 아파트 전용 필터링, 지분/비아파트/500세대미만 제외, 중복방지 및 추가유찰 재알림 검증"""
+    from app.database import (
+        delete_property_by_pk,
+        ensure_seeded,
+        get_connection,
+        load_all_properties,
+        load_large_apartment_auctions,
+        mark_large_apartment_alerts_notified,
+        upsert_property,
+    )
+
+    ensure_seeded()
+    template_prop = load_all_properties(attractive_only=False)[0]
+
+    test_cases = [
+        ("2099타경90546", "서울특별시 강남구 세곡동 525 강남데시앙파크 101동 501호", "아파트", 546, False, "진행중"),
+        ("2099타경90498", "서울특별시 강남구 수서동 712 수서한아름 102동 301호", "아파트", 498, False, "진행중"),
+        ("2099타경90999", "서울특별시 송파구 방이동 89 올림픽선수기자촌 101동 201호", "아파트", 5540, True, "진행중"),
+        ("2099타경90888", "서울특별시 서초구 서초동 1330-4 아르누보씨티2", "오피스텔", 600, False, "진행중"),
+        ("2099타경90777", "서울특별시 송파구 가락동 헬리오시티 201동 1001호", "아파트", 9510, False, "낙찰"),
+    ]
+    inserted_pks = []
+    try:
+        for c_no, addr, ptype, hh, is_share, st in test_cases:
+            p = template_prop.model_copy(deep=True)
+            p.case_no = c_no
+            p.item_no = 1
+            p.address = addr
+            p.property_type = ptype
+            p.failed_count = 1
+            p.status = st
+            p.winning_bid_price = None
+            p.bdsplanet.household_count = hh
+            p.is_share_auction = is_share
+            upsert_property(p)
+            inserted_pks.append((p.court_code, p.case_no, p.item_no))
+
+        # 1) 500세대 이상 필터링 검증: 546세대만 통과, 498세대/지분매각/오피스텔/낙찰 모두 제외
+        matched = load_large_apartment_auctions(
+            min_households=500,
+            exclude_sold=True,
+            exclude_share_auction=True,
+            only_unnotified=False,
+        )
+        matched_nos = {p.case_no for p in matched}
+        assert "2099타경90546" in matched_nos
+        assert "2099타경90498" not in matched_nos
+        assert "2099타경90999" not in matched_nos
+        assert "2099타경90888" not in matched_nos
+        assert "2099타경90777" not in matched_nos
+
+        # 2) 미발송(only_unnotified=True) 중복 방지 및 추가 유찰 시 재알림 검증
+        unnotified_before = load_large_apartment_auctions(min_households=500, only_unnotified=True)
+        target = next((p for p in unnotified_before if p.case_no == "2099타경90546"), None)
+        assert target is not None
+
+        mark_large_apartment_alerts_notified([target])
+        unnotified_after = load_large_apartment_auctions(min_households=500, only_unnotified=True)
+        assert "2099타경90546" not in {p.case_no for p in unnotified_after}
+
+        # 추가 유찰(failed_count 1 -> 2, 최저가 하락) 발생 시 다시 미발송 목록에 포함되어야 함
+        target.failed_count = 2
+        target.min_bid_price = int(target.min_bid_price * 0.8)
+        upsert_property(target)
+        unnotified_refailed = load_large_apartment_auctions(min_households=500, only_unnotified=True)
+        assert "2099타경90546" in {p.case_no for p in unnotified_refailed}
+    finally:
+        for pk in inserted_pks:
+            delete_property_by_pk(*pk)
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM large_apt_alert_log WHERE case_no LIKE '2099타경90%'")
+            conn.commit()
+
+
+def test_large_apartment_telegram_routing_and_api() -> None:
+    """500세대+ 아파트 전용 텔레그램 봇 명령어·콜백 및 FastAPI/대시보드 연동 검증"""
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.telegram_notifier import TelegramBotPoller
+
+    poller = TelegramBotPoller()
+    txt_cmd, kb_cmd = poller.route_message_text("/apt500")
+    assert "500세대 이상 대단지 아파트 경매" in txt_cmd
+    assert "inline_keyboard" in kb_cmd
+
+    txt_cb, _ = poller.route_callback("menu:large_apt")
+    assert "500세대 이상 대단지 아파트 경매" in txt_cb
+
+    txt_cb1000, _ = poller.route_callback("menu:large_apt_1000")
+    assert "1,000세대 이상 대단지 아파트 경매" in txt_cb1000
+
+    client = TestClient(app)
+    resp = client.get("/api/alerts/large-apartments?min_households=500")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["min_households"] == 500
+    assert body["count"] >= 1
+    for item in body["items"]:
+        assert item["household_count"] >= 500
+        assert "아파트" in item["property_type"]
+        assert item["is_share_auction"] is False
+
+    html_resp = client.get("/")
+    assert html_resp.status_code == 200
+    assert "500세대+ 아파트" in html_resp.text
+    assert 'id="nav-tab-large-apt"' in html_resp.text
+    assert 'id="large-apt-view-section"' in html_resp.text
+    assert "filterLargeAptView(" in html_resp.text
+    assert "sortLargeAptCards(" in html_resp.text
+    assert "data-large-apt=" in html_resp.text
+    assert "sendLargeAptAlert(" in html_resp.text
+
+
+

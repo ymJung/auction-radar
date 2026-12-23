@@ -10,10 +10,13 @@ wheels/
 # Virtual environments
 .venv/
 
-# Runtime logs, PID files, and SQLite DB
+# Runtime logs, PID files, thumbnails, and SQLite DB
 logs/
 data/*.db
 data/*.db-journal
+data/country_house_thumbs/
 
-# Secrets
+# Secrets & local environment overrides
 .env
+.env.*
+!.env.example

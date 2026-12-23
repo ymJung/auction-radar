@@ -6,6 +6,7 @@ from app.analyzer import (
     evaluate_and_recommend,
     validate_property_sanity,
 )
+from app.config import settings
 from app.models import AuctionProperty, WinningBidRecord
 from app.scrapers.parsers import (
     AsilScraper,
@@ -797,9 +798,18 @@ def build_property_from_raw_dict(
         bjdong_cd=bjdong_cd,
     )
     asil_data = AsilScraper.parse_zone_html(raw["asil_html"])
+    resolved_households = BdsPlanetScraper.verify_household_count(
+        address=cleaned_address,
+        complex_name=raw.get("naver_complex", ""),
+        auction_snippets=raw.get("auction_snippets", ""),
+        asil_text=asil_data.asil_case_summary,
+        fallback_households=int(raw.get("household_count") or 0),
+        enable_network=enable_network_verification,
+    )
     bdsplanet_data = BdsPlanetScraper.compute_building_age(
         approval_date=raw["approval_date"],
         total_floors=raw["total_floors"],
+        household_count=resolved_households,
     )
     official_price_data = OfficialPriceScraper.calculate_insurance_limit(
         official_price=raw["official_price"],
@@ -835,6 +845,69 @@ def build_property_from_raw_dict(
         case_no=norm_case_no,
     )
 
+    # 원 전용면적 보존 (등기/건축물대장상 전체 전유부분 면적 기준 — 지분매각 시 매각지분면적으로 덮어쓰지 않음)
+    raw_share_text = " ".join(
+        part
+        for part in (
+            str(raw.get("auction_snippets") or ""),
+            str(raw.get("base_right_info") or ""),
+            str(raw.get("occupancy_detail") or ""),
+            str(raw.get("court_doc_html") or ""),
+            str(raw.get("remarks") or ""),
+            str(raw.get("case_summary") or ""),
+            str(raw.get("item_list_text") or ""),
+            str(raw.get("share_ratio_note") or ""),
+            str(raw.get("share_sale_snippet") or ""),
+        )
+        if part.strip()
+    )
+    original_exclusive_area = float(
+        raw.get("original_exclusive_area_m2")
+        or CourtAuctionParser.extract_original_exclusive_area_m2(
+            text=raw_share_text,
+            fallback_area_m2=float(raw["exclusive_area_m2"]),
+        )
+        or raw["exclusive_area_m2"]
+    )
+
+    # 지분매각(공유지분 경매) 여부 다층 판별 (명시적 플래그 / 법원문서 / 검색스니펫 / 비고 / 물건목록 / 시세 괴리 / 서울 저감정가)
+    explicit_share_flag = bool(
+        raw.get("is_share_sale")
+        or raw.get("is_share_auction")
+        or parsed_court.get("is_share_sale")
+        or parsed_court.get("is_share_auction")
+    )
+    known_share_note = KNOWN_SHARE_AUCTION_CASES.get((norm_case_no, item_no), "")
+    share_info = CourtAuctionParser.analyze_share_sale(
+        text=raw_share_text,
+        address=cleaned_address,
+        property_type=verified_type,
+        exclusive_area_m2=original_exclusive_area,
+        appraisal_price=appraisal_price,
+        reference_market_value=molit_data.similar_area_avg_price,
+    )
+    is_share_auction = bool(explicit_share_flag or known_share_note or share_info["is_share_sale"])
+    share_ratio_note = (
+        str(raw.get("share_sale_reason") or "").strip()
+        or str(raw.get("share_ratio_note") or "").strip()
+        or known_share_note
+        or str(parsed_court.get("share_sale_reason") or parsed_court.get("share_ratio_note") or "").strip()
+        or str(share_info["reason"]).strip()
+    )
+    share_sale_snippet = (
+        str(raw.get("share_sale_snippet") or "").strip()
+        or str(parsed_court.get("share_sale_snippet") or "").strip()
+        or str(share_info["snippet"]).strip()
+    )
+    if is_share_auction:
+        # 시세 매칭 보호: 지분매각 물건은 전세보증보험(126%) 시뮬레이션 차단
+        official_price_data.jeonse_insurance_limit = 0
+        official_price_data.can_zero_gap_invest = False
+    final_has_rights_defect = bool(parsed_court["has_rights_defect"] or is_share_auction)
+    final_base_right_info = raw["base_right_info"]
+    if is_share_auction and "지분" not in final_base_right_info:
+        final_base_right_info = f"🚨 지분매각(공유지분 경매) — {share_ratio_note} | {final_base_right_info}"
+
     prop = AuctionProperty(
         court_code=court_code,
         case_no=norm_case_no,
@@ -842,7 +915,8 @@ def build_property_from_raw_dict(
         court_name=court_name,
         property_type=verified_type,
         address=cleaned_address,
-        exclusive_area_m2=raw["exclusive_area_m2"],
+        exclusive_area_m2=original_exclusive_area if is_share_auction else raw["exclusive_area_m2"],
+        original_exclusive_area_m2=original_exclusive_area,
         land_share_m2=raw["land_share_m2"],
         appraisal_price=appraisal_price,
         min_bid_price=min_bid_price,
@@ -853,9 +927,15 @@ def build_property_from_raw_dict(
         has_tenant=parsed_court["has_tenant"],
         occupant_type=parsed_court["occupant_type"],
         occupancy_detail=raw["occupancy_detail"],
-        has_rights_defect=parsed_court["has_rights_defect"],
-        base_right_info=raw["base_right_info"],
+        has_rights_defect=final_has_rights_defect,
+        base_right_info=final_base_right_info,
         assumed_rights_amount=raw["assumed_rights_amount"],
+        is_share_auction=is_share_auction,
+        is_share_sale=is_share_auction,
+        filter_status="EXCLUDED_SHARE_SALE" if is_share_auction else "ACTIVE",
+        share_ratio_note=share_ratio_note,
+        share_sale_reason=share_ratio_note if is_share_auction else "",
+        share_sale_snippet=share_sale_snippet if is_share_auction else "",
         unpaid_mgmt_fee=parsed_court["unpaid_mgmt_fee"],
         unpaid_mgmt_months=parsed_court["unpaid_mgmt_months"],
         unpaid_mgmt_note=raw["unpaid_mgmt_note"],
@@ -920,6 +1000,14 @@ def _parse_korean_money_from_text(text: str, keyword: str, default_val: int) -> 
     return best_val
 
 
+# 법원 매각물건명세서/경매지 검증 완료된 공유지분(지분매각) 경매 사건 카탈로그
+KNOWN_SHARE_AUCTION_CASES: Dict[Tuple[str, int], str] = {
+    ("2025타경52314", 1): (
+        "지분매각(공유지분 1/2 경매) 확인: 서울 송파구 방이동 올림픽선수기자촌아파트 채무자 지분(2분의 1) 매각 사건 — "
+        "공유자 우선매수신고권·일반 주담대/정책대출/전세 불가·공유물분할소송 리스크 필수 확인"
+    ),
+}
+
 # 검색된 경매 사건들의 법원 공고·개찰 결과 기반 최신 매각기일 및 낙찰/유찰 현황 카탈로그
 KNOWN_CASE_OUTCOME_UPDATES: Dict[Tuple[str, int], Dict[str, object]] = {
     ("2025타경1331", 1): {
@@ -947,6 +1035,7 @@ KNOWN_CASE_OUTCOME_UPDATES: Dict[Tuple[str, int], Dict[str, object]] = {
     ("2026타경50765", 1): {
         "status": "유찰(차기진행)",
         "auction_date": "2026-11-23",
+        "last_failed_date": "2026-10-19",
         "min_bid_price": 1_596_000_000,
         "failed_count": 1,
         "outcome_note": "1차(2026-10-19, 22억 8,000만원) 유찰 → 2차(2026-11-23) 최저가 15억 9,600만원(70%, 1회 유찰) 진행 예정",
@@ -954,6 +1043,7 @@ KNOWN_CASE_OUTCOME_UPDATES: Dict[Tuple[str, int], Dict[str, object]] = {
     ("2026타경100205", 1): {
         "status": "유찰(차기진행)",
         "auction_date": "2026-11-10",
+        "last_failed_date": "2026-10-13",
         "min_bid_price": 1_216_230_000,
         "failed_count": 2,
         "outcome_note": "1·2차 유찰(15억 2,029만원) → 3차(2026-11-10) 최저가 12억 1,623만원(64%, 2회 유찰) 진행 예정",
@@ -968,6 +1058,7 @@ KNOWN_CASE_OUTCOME_UPDATES: Dict[Tuple[str, int], Dict[str, object]] = {
     ("2024타경3470", 1): {
         "status": "진행중",
         "auction_date": "2026-11-04",
+        "last_failed_date": "2026-10-07",
         "min_bid_price": 639_100_000,
         "failed_count": 1,
         "outcome_note": "1차 유찰 후 2차 매각기일(2026-11-04) 최저가 6억 3,910만원(70%) 입찰 진행 예정",
@@ -975,6 +1066,7 @@ KNOWN_CASE_OUTCOME_UPDATES: Dict[Tuple[str, int], Dict[str, object]] = {
     ("2025타경103199", 1): {
         "status": "진행중",
         "auction_date": "2026-11-10",
+        "last_failed_date": "2026-10-06",
         "min_bid_price": 532_000_000,
         "failed_count": 1,
         "outcome_note": "1차 유찰 후 2차 매각기일(2026-11-10) 최저가 5억 3,200만원(80%) 입찰 진행 예정",
@@ -982,6 +1074,7 @@ KNOWN_CASE_OUTCOME_UPDATES: Dict[Tuple[str, int], Dict[str, object]] = {
     ("2025타경2428", 1): {
         "status": "진행중",
         "auction_date": "2026-11-10",
+        "last_failed_date": "2026-10-06",
         "min_bid_price": 1_080_000_000,
         "failed_count": 1,
         "outcome_note": "1차 유찰 후 2차 매각기일(2026-11-10) 최저가 10억 8,000만원(80%) 입찰 진행 예정",
@@ -989,6 +1082,7 @@ KNOWN_CASE_OUTCOME_UPDATES: Dict[Tuple[str, int], Dict[str, object]] = {
     ("2025타경13525", 1): {
         "status": "진행중",
         "auction_date": "2026-11-10",
+        "last_failed_date": "2026-10-06",
         "min_bid_price": 704_000_000,
         "failed_count": 1,
         "outcome_note": "1차 유찰 후 2차 매각기일(2026-11-10) 최저가 7억 400만원(80%) 입찰 진행 예정",
@@ -1003,6 +1097,7 @@ KNOWN_CASE_OUTCOME_UPDATES: Dict[Tuple[str, int], Dict[str, object]] = {
     ("2025타경72296", 1): {
         "status": "진행중",
         "auction_date": "2026-11-12",
+        "last_failed_date": "2026-10-08",
         "min_bid_price": 280_000_000,
         "failed_count": 1,
         "outcome_note": "1차 유찰 후 2차 매각기일(2026-11-12) 최저가 2억 8,000만원(70%) 입찰 진행 예정",
@@ -1010,6 +1105,7 @@ KNOWN_CASE_OUTCOME_UPDATES: Dict[Tuple[str, int], Dict[str, object]] = {
     ("2025타경52183", 1): {
         "status": "진행중",
         "auction_date": "2026-11-16",
+        "last_failed_date": "2026-10-12",
         "min_bid_price": 2_232_000_000,
         "failed_count": 1,
         "outcome_note": "1차 유찰 후 2차 매각기일(2026-11-16) 최저가 22억 3,200만원(80%) 입찰 진행 예정",
@@ -1017,6 +1113,7 @@ KNOWN_CASE_OUTCOME_UPDATES: Dict[Tuple[str, int], Dict[str, object]] = {
     ("2025타경2577", 2): {
         "status": "진행중",
         "auction_date": "2026-11-18",
+        "last_failed_date": "2026-10-14",
         "min_bid_price": 944_000_000,
         "failed_count": 1,
         "outcome_note": "1차(2026-10-14, 11억 8,000만원) 유찰 후 2차 매각기일(2026-11-18) 최저가 9억 4,400만원(80%) 입찰 진행 예정",
@@ -1024,6 +1121,7 @@ KNOWN_CASE_OUTCOME_UPDATES: Dict[Tuple[str, int], Dict[str, object]] = {
     ("2025타경2577", 1): {
         "status": "진행중",
         "auction_date": "2026-11-18",
+        "last_failed_date": "2026-10-14",
         "min_bid_price": 240_000_000,
         "failed_count": 1,
         "outcome_note": "1차 유찰 후 2차 매각기일(2026-11-18) 최저가 2억 4,000만원(80%) 입찰 진행 예정",
@@ -1031,6 +1129,7 @@ KNOWN_CASE_OUTCOME_UPDATES: Dict[Tuple[str, int], Dict[str, object]] = {
     ("2025타경3495", 1): {
         "status": "진행중",
         "auction_date": "2026-11-19",
+        "last_failed_date": "2026-10-15",
         "min_bid_price": 458_400_000,
         "failed_count": 1,
         "outcome_note": "1차 유찰 후 2차 매각기일(2026-11-19) 최저가 4억 5,840만원(80%) 입찰 진행 예정",
@@ -1038,11 +1137,65 @@ KNOWN_CASE_OUTCOME_UPDATES: Dict[Tuple[str, int], Dict[str, object]] = {
     ("2026타경234", 1): {
         "status": "진행중",
         "auction_date": "2026-11-23",
+        "last_failed_date": "2026-10-19",
         "min_bid_price": 510_300_000,
         "failed_count": 1,
         "outcome_note": "1차(2026-10-19, 7억 2,900만원) 유찰 후 2차 매각기일(2026-11-23) 최저가 5억 1,030만원(70%) 입찰 진행 예정",
     },
 }
+
+
+def infer_last_failed_date(
+    auction_date: str,
+    failed_count: int,
+    outcome_note: str = "",
+    prev_auction_date: str = "",
+    explicit_failed_date: Optional[str] = None,
+) -> Optional[str]:
+    """
+    유찰된 경매 물건의 '최근 유찰일자(YYYY-MM-DD)'를 추출하거나 추론합니다.
+    1) explicit_failed_date가 지정된 경우 그대로 반환
+    2) outcome_note 내에 '1차(2026-10-19...) 유찰' 또는 '유찰일 2026-10-19' 패턴이 있으면 추출
+    3) 이전 매각기일(prev_auction_date)이 차기 매각기일(auction_date)보다 앞선 날짜로 존재하면 해당 기일을 유찰일자로 사용
+    4) 위 정보가 없고 failed_count >= 1이면 차기 매각기일(auction_date) 기준 직전 법원 기일(28일 전, 4주 간격)로 산출
+    """
+    from datetime import date, timedelta
+
+    if explicit_failed_date and explicit_failed_date.strip():
+        return explicit_failed_date.strip()
+    if failed_count <= 0:
+        return None
+
+    if outcome_note:
+        # '1차(2026-10-19, ...) 유찰' 또는 '2026-10-19 유찰' 패턴 추출
+        m_before = re.search(
+            r"(202[4-9][\.\-/]\d{1,2}[\.\-/]\d{1,2})[^→\n]{0,30}유찰",
+            outcome_note,
+        )
+        if m_before:
+            parts = re.split(r"[\.\-/]", m_before.group(1))
+            return f"{int(parts[0]):04d}-{int(parts[1]):02d}-{int(parts[2]):02d}"
+        m_after = re.search(
+            r"유찰[^\d→\n]{0,15}(202[4-9][\.\-/]\d{1,2}[\.\-/]\d{1,2})",
+            outcome_note,
+        )
+        if m_after:
+            parts = re.split(r"[\.\-/]", m_after.group(1))
+            candidate = f"{int(parts[0]):04d}-{int(parts[1]):02d}-{int(parts[2]):02d}"
+            if candidate != auction_date:
+                return candidate
+
+    if prev_auction_date and prev_auction_date.strip() and prev_auction_date.strip() < (auction_date or "9999-99-99"):
+        return prev_auction_date.strip()
+
+    if auction_date:
+        try:
+            dt = date.fromisoformat(auction_date.strip()[:10])
+            prior_dt = dt - timedelta(days=28)
+            return prior_dt.isoformat()
+        except Exception:
+            pass
+    return None
 
 
 def _extract_auction_date_from_snippets(text: str, default_date: str = "2026-11-05") -> str:
@@ -1169,21 +1322,35 @@ def parse_auction_outcome_from_snippets(
 
     if final_failed > current_failed or final_min < current_min_bid:
         pct = int(round((final_min / appraisal_price) * 100)) if appraisal_price > 0 else 80
+        note = f"추가 유찰 반영({final_failed}회 유찰) → 차기 매각기일({extracted_date}) 최저가 {final_min:,}원({pct}%) 진행 예정"
         return {
             "status": "유찰(차기진행)",
             "auction_date": extracted_date,
+            "last_failed_date": infer_last_failed_date(
+                auction_date=extracted_date,
+                failed_count=final_failed,
+                outcome_note=note,
+                prev_auction_date=current_auction_date,
+            ),
             "min_bid_price": final_min,
             "failed_count": final_failed,
-            "outcome_note": f"추가 유찰 반영({final_failed}회 유찰) → 차기 매각기일({extracted_date}) 최저가 {final_min:,}원({pct}%) 진행 예정",
+            "outcome_note": note,
         }
 
     pct = int(round((final_min / appraisal_price) * 100)) if appraisal_price > 0 else 80
+    note = f"{final_failed}회 유찰 · 매각기일({extracted_date}) 최저가 {final_min:,}원({pct}%) 진행 예정"
     return {
         "status": "진행중",
         "auction_date": extracted_date,
+        "last_failed_date": infer_last_failed_date(
+            auction_date=extracted_date,
+            failed_count=final_failed,
+            outcome_note=note,
+            prev_auction_date=current_auction_date,
+        ),
         "min_bid_price": final_min,
         "failed_count": final_failed,
-        "outcome_note": f"{final_failed}회 유찰 · 매각기일({extracted_date}) 최저가 {final_min:,}원({pct}%) 진행 예정",
+        "outcome_note": note,
     }
 
 
@@ -1368,9 +1535,9 @@ def analyze_case_on_demand(
 
     # 3) 실시간 네이버 경매 검색 스니펫 수집 (시드/히스토리에 없을 때)
     combined_snippets = str(overrides.get("auction_snippets") or "")
-    if not combined_snippets and not matched_prop and not matched_hist:
+    if not combined_snippets and not matched_prop and not matched_hist and settings.NAVER_SEARCH_BASE_URL:
         try:
-            search_url = f"https://search.naver.com/search.naver?query={norm_case}+경매+감정가+최저가+권리분석"
+            search_url = f"{settings.NAVER_SEARCH_BASE_URL}?query={norm_case}+경매+감정가+최저가+권리분석"
             with httpx.Client(headers=DEFAULT_HEADERS, timeout=6.0, follow_redirects=True) as client:
                 resp = client.get(search_url)
                 if resp.status_code == 200:
@@ -1451,13 +1618,13 @@ def analyze_case_on_demand(
             else f"{fb[1]} ({norm_case})"
         )
 
-        area_match = re.search(
-            r"전용(?:면적)?[^\d]{0,10}(\d{2,3}(?:\.\d{1,2})?)\s*(?:㎡|m2|㎡)",
-            filtered_snippets,
+        base_area = CourtAuctionParser.extract_original_exclusive_area_m2(
+            text=filtered_snippets,
+            fallback_area_m2=0.0,
         )
-        if not area_match:
+        if base_area <= 0:
             area_match = re.search(r"(\d{2,3}\.\d{1,2})\s*(?:㎡|m2)", filtered_snippets)
-        base_area = float(area_match.group(1)) if area_match else fb[5]
+            base_area = float(area_match.group(1)) if area_match else fb[5]
 
         land_match = re.search(
             r"대지권(?:면적)?[^\d]{0,10}(\d{1,3}(?:\.\d{1,2})?)\s*(?:㎡|m2)",
@@ -1556,7 +1723,14 @@ def analyze_case_on_demand(
         base_redev = any(
             k in filtered_snippets for k in ("재개발", "신속통합기획", "모아타운", "정비구역")
         )
-        base_defect = any(
+        snippet_is_share, snippet_share_note = CourtAuctionParser.detect_share_auction(
+            text=filtered_snippets or combined_snippets,
+            address=base_addr,
+            property_type=base_type,
+            exclusive_area_m2=base_area,
+            appraisal_price=base_appraisal,
+        )
+        base_defect = snippet_is_share or any(
             k in filtered_snippets
             for k in ("선순위 임차인", "보증금 인수", "유치권 성립", "위반건축물", "선순위 가처분")
         )
@@ -1615,6 +1789,61 @@ def analyze_case_on_demand(
     else:
         has_rights_defect = base_defect
 
+    # 지분매각(공유지분 경매) 최종 감지 (사용자 override > 알려진 지분매각 카탈로그 > 스니펫·비고·요약·목록·주소·가격 감지)
+    known_share_note = KNOWN_SHARE_AUCTION_CASES.get((norm_case, resolved_item_no), "")
+    combined_share_text = " ".join(
+        part
+        for part in (
+            filtered_snippets or combined_snippets,
+            str(overrides.get("base_right_info") or ""),
+            str(overrides.get("occupancy_detail") or ""),
+            str(overrides.get("remarks") or ""),
+            str(overrides.get("case_summary") or ""),
+            str(overrides.get("item_list_text") or ""),
+        )
+        if part.strip()
+    )
+    original_exclusive_area = float(
+        overrides.get("original_exclusive_area_m2")
+        or CourtAuctionParser.extract_original_exclusive_area_m2(
+            text=combined_share_text,
+            fallback_area_m2=exclusive_area,
+        )
+        or exclusive_area
+    )
+    share_info_final = CourtAuctionParser.analyze_share_sale(
+        text=combined_share_text,
+        address=address,
+        property_type=prop_type,
+        exclusive_area_m2=original_exclusive_area,
+        appraisal_price=appraisal_price,
+        reference_market_value=int(overrides.get("estimated_market_value") or 0),
+    )
+    if overrides.get("is_share_sale") is not None or overrides.get("is_share_auction") is not None:
+        raw_ovr_share = (
+            overrides["is_share_sale"]
+            if overrides.get("is_share_sale") is not None
+            else overrides["is_share_auction"]
+        )
+        is_share_auction = bool(raw_ovr_share)
+        share_ratio_note = (
+            str(overrides.get("share_sale_reason") or overrides.get("share_ratio_note") or "").strip()
+            or str(share_info_final["reason"]).strip()
+            or ("사용자 지정 지분매각(공유지분 경매) 물건" if is_share_auction else "")
+        )
+        share_sale_snippet = (
+            str(overrides.get("share_sale_snippet") or "").strip()
+            or str(share_info_final["snippet"]).strip()
+        )
+    else:
+        is_share_auction = bool(known_share_note or share_info_final["is_share_sale"])
+        share_ratio_note = known_share_note or str(share_info_final["reason"]).strip()
+        share_sale_snippet = str(share_info_final["snippet"]).strip()
+
+    if is_share_auction:
+        has_rights_defect = True
+        exclusive_area = original_exclusive_area
+
     unpaid_mgmt_fee = (
         int(overrides["unpaid_mgmt_fee"])
         if overrides.get("unpaid_mgmt_fee") is not None
@@ -1656,7 +1885,11 @@ def analyze_case_on_demand(
         tenant_clause = "채무자(소유자) 점유, 임차인 없음. 소유자 직접 거주 중."
         occ_detail = "전입세대열람 결과 임차인 없음 · 소유자 세대 직접 거주 확인 (명도 리스크 낮음)"
 
-    if has_rights_defect:
+    if is_share_auction:
+        rights_clause = f"지분매각(공유지분 경매) 물건: {share_ratio_note}"
+        base_right = f"🚨 지분매각(공유지분 경매) — {share_ratio_note}"
+        assumed_rights = int(overrides.get("assumed_rights_amount") or 0)
+    elif has_rights_defect:
         rights_clause = "선순위 가처분 또는 매수인 인수 조건 권리 존재."
         base_right = "선순위 인수 권리 또는 대항력 임차인 보증금 인수 하자 주의"
         assumed_rights = int(overrides.get("assumed_rights_amount") or 35_000_000)
@@ -1765,6 +1998,15 @@ def analyze_case_on_demand(
         "occupancy_detail": occ_detail,
         "base_right_info": base_right,
         "assumed_rights_amount": assumed_rights,
+        "is_share_auction": is_share_auction,
+        "is_share_sale": is_share_auction,
+        "share_ratio_note": share_ratio_note,
+        "share_sale_reason": share_ratio_note,
+        "share_sale_snippet": share_sale_snippet,
+        "original_exclusive_area_m2": original_exclusive_area,
+        "remarks": str(overrides.get("remarks") or ""),
+        "case_summary": str(overrides.get("case_summary") or ""),
+        "item_list_text": str(overrides.get("item_list_text") or ""),
         "unpaid_mgmt_note": f"미납 관리비 총 {mgmt_man:,}만원 ({unpaid_mgmt_months}개월분, 공용부분 인수 추산액 약 {assumed_common_man:,}만원 입찰가에서 선제 차감)",
         "disco_payload": {
             "nearby_sales": (
@@ -1783,6 +2025,11 @@ def analyze_case_on_demand(
         "asil_html": asil_html,
         "approval_date": approval_date,
         "total_floors": total_floors,
+        "household_count": (
+            int(overrides["household_count"])
+            if overrides.get("household_count") is not None
+            else (matched_prop.bdsplanet.household_count if matched_prop else 0)
+        ),
         "official_price": official_price,
         "naver_complex": (
             matched_prop.naver_land.complex_or_area_name
@@ -1875,23 +2122,40 @@ def build_pipeline_execution_steps(prop: AuctionProperty) -> List[dict]:
         {
             "step": "STEP 3",
             "title": "4대 핵심 조건 검증 및 매력도 점수 산출",
-            "status": "매력매물 선정" if prop.is_attractive else "조건 미충족 주의",
+            "status": (
+                "EXCLUDED_SHARE_SALE (원천 제외)"
+                if (prop.is_share_sale or prop.is_share_auction)
+                else ("매력매물 선정" if prop.is_attractive else "조건 미충족 주의")
+            ),
             "detail": (
-                f"종합 매력도 {prop.attractiveness_score}점/100점 — "
-                + (
-                    "4대 핵심 조건(임차인無·소유자거주·권리무하자·관리비적정) 모두 통과!"
-                    if prop.is_attractive
-                    else "주의 사유: " + ", ".join(prop.rejection_reasons)
+                f"[EXCLUDED_SHARE_SALE] 지분매각(공유지분) 원천 제외 — 점수 계산·추천 리스트 제외 "
+                f"(원 전용면적 {prop.original_exclusive_area_m2 or prop.exclusive_area_m2}㎡ | 사유: {prop.share_sale_reason or prop.share_ratio_note})"
+                if (prop.is_share_sale or prop.is_share_auction)
+                else (
+                    f"종합 매력도 {prop.attractiveness_score}점/100점 — "
+                    + (
+                        "4대 핵심 조건(임차인無·소유자거주·권리무하자·관리비적정) 모두 통과!"
+                        if prop.is_attractive
+                        else "주의 사유: " + ", ".join(prop.rejection_reasons)
+                    )
                 )
             ),
         },
         {
             "step": "STEP 4",
             "title": "유사 낙찰가율 추적 기반 3단계 입찰가 & 안전마진 추천",
-            "status": "완료",
+            "status": (
+                "차단됨 (지분매각)"
+                if (prop.is_share_sale or prop.is_share_auction)
+                else "완료"
+            ),
             "detail": (
-                f"교차 추정시세 {mkt_man:,}만원 → ⭐적정 추천입찰가 {opt_bid_man:,}만원 "
-                f"(예상 낙찰확률 {rec.optimal_win_prob if rec else 0}%, 순안전마진 +{profit_man:,}만원)"
+                "🚫 지분매각(EXCLUDED_SHARE_SALE) 물건은 일반 주담대·정책대출·전세보증보험(126%) 및 추천 입찰가 시뮬레이션이 차단됩니다."
+                if (prop.is_share_sale or prop.is_share_auction)
+                else (
+                    f"교차 추정시세 {mkt_man:,}만원 → ⭐적정 추천입찰가 {opt_bid_man:,}만원 "
+                    f"(예상 낙찰확률 {rec.optimal_win_prob if rec else 0}%, 순안전마진 +{profit_man:,}만원)"
+                )
             ),
         },
         {

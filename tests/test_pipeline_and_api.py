@@ -273,7 +273,7 @@ def test_helio_city_fact_check_fixes_building_age_ltv50_jeonse_cap_and_tax():
     helio_data = res_helio.json()
     liq = helio_data["liquidity_analysis"]
     assert "2018-12-28" in helio_data["text"]
-    assert "투기과열지구 규제 적용 (무주택 LTV 최대 50% 캡" in helio_data["text"]
+    assert "LTV 최대 40% 캡" in helio_data["text"]
     assert "시장 전세가 캡 적용" in helio_data["text"]
 
     strat_map = {s["id"]: s for s in liq["strategies"]}
@@ -282,8 +282,8 @@ def test_helio_city_fact_check_fixes_building_age_ltv50_jeonse_cap_and_tax():
     assert strat_map["newborn_special"]["max_financing"] == 0
     # 생애최초: 최대 6억 캡
     assert strat_map["first_time_buyer"]["max_financing"] == 600_000_000
-    # 경락잔금대출: 투기과열지구 LTV 50% 캡 (약 12.37억, 기존 18.3억 과대산정 방지)
-    assert strat_map["auction_balance_loan"]["max_financing"] <= int(liq["target_bid"] * 0.50)
+    # 경락잔금대출: 규제지역 LTV 40% 캡 (기존 70~80% 과대산정 방지)
+    assert strat_map["auction_balance_loan"]["max_financing"] <= int(liq["target_bid"] * 0.40)
     # 전세레버리지: 보증보험 126%(23.52억)가 아닌 시장 전세호가(18.809억) 캡 적용
     assert strat_map["jeonse_126_leverage"]["max_financing"] < 2_000_000_000
 

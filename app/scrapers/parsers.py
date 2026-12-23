@@ -34,9 +34,326 @@ class CourtAuctionParser:
     """
 
     @staticmethod
+    def _mask_non_share_sale_phrases(text: str) -> str:
+        """
+        오탐 방지(안전장치):
+        정상적인 100% 소유권 아파트/집합건물의 '대지권 지분(예: 대지권 26.95/1000)',
+        '대지권비율(10000분의 269.5)', '토지 지분 비율', '대지지분 45.48㎡',
+        명시적 부정 표현('지분매각 아님', '공유자 없음'), 날짜/층수 슬래시 표기를
+        원본 길이를 유지한 공백으로 마스킹합니다(원본 스니펫 인덱스 보존).
+        """
+        def _blank(match: re.Match) -> str:
+            return " " * (match.end() - match.start())
+
+        masked = text
+        safe_patterns = [
+            # 1) 대지권 비율 / 대지권 지분 / 소유권대지권 (정상 100% 소유권 아파트의 대지권 표시)
+            r"소유권\s*대지권\s*(?:비율|지분)?\s*[:：\(]?\s*[\d,\.]+\s*(?:/|분의)\s*[\d,\.]+\)?",
+            r"대지권\s*(?:의\s*)?(?:비율|지분|표시|면적)?\s*[:：\(]?\s*[\d,\.]+\s*(?:/|분의)\s*[\d,\.]+\)?",
+            r"대지\s*권?\s*지분\s*비율(?:\s*[:：\(]?\s*[\d,\.]+\s*(?:/|분의)\s*[\d,\.]+\)?)?",
+            r"대지권?\s*지분(?:\s*[:：\(]?\s*[\d,\.]+\s*(?:㎡|m2|평|%|(?:/|분의)\s*[\d,\.]+)\)?)?",
+            r"대지권\s*목적(?:인)?\s*토지[^.\n]{0,60}?[\d,\.]+\s*(?:/|분의)\s*[\d,\.]+",
+            # 2) 토지 지분 비율 / 토지 지분 면적 (전유부분 소유권 지분매각과 구분)
+            r"토지\s*(?:공유)?\s*지분\s*비율(?:\s*[:：\(]?\s*[\d,\.]+\s*(?:/|분의)\s*[\d,\.]+\)?)?",
+            r"토지\s*(?:공유)?\s*지분\s*[:：\(]?\s*[\d,\.]+\s*(?:㎡|m2|평|%|(?:/|분의)\s*[\d,\.]+)\)?",
+            # 3) 명시적 부정 문구
+            r"지분\s*(?:매각|경매)\s*(?:아님|없음|제외|해당\s*없음|비해당)",
+            r"비\s*지분(?:매각|경매)?",
+            r"지분\s*(?:아님|해당\s*없음)",
+            r"공유\s*지분\s*(?:없음|아님|해당\s*없음)",
+            r"공유자\s*(?:우선\s*매수\s*신고\s*)?(?:없음|미존재|미신청|해당\s*없음)",
+            r"우선\s*매수\s*신고\s*(?:없음|미신청|해당\s*없음|불가)",
+            # 4) 비지분 슬래시 표기 (날짜, 층수, 호/세대/회차)
+            r"(?:19|20)\d{2}\s*/\s*\d{1,2}(?:\s*/\s*\d{1,2})?",
+            r"(?:지상|지하|총)?\s*\d{1,2}\s*/\s*\d{1,2}\s*층",
+            r"(?:물건|회|차|세대|동|개|건)\s*\d{1,3}\s*/\s*\d{1,3}",
+        ]
+        for pat in safe_patterns:
+            masked = re.sub(pat, _blank, masked)
+        return masked
+
+    @staticmethod
+    def _extract_snippet(raw_text: str, start: int, end: int, radius: int = 45) -> str:
+        """디버깅·로그 확인용 원본 텍스트 스니펫을 추출합니다."""
+        if not raw_text:
+            return ""
+        s = max(0, start - radius)
+        e = min(len(raw_text), end + radius)
+        snippet = re.sub(r"\s+", " ", raw_text[s:e]).strip()
+        prefix = "..." if s > 0 else ""
+        suffix = "..." if e < len(raw_text) else ""
+        return f"{prefix}{snippet}{suffix}"
+
+    @staticmethod
+    def analyze_share_sale(
+        text: str = "",
+        address: str = "",
+        property_type: str = "",
+        exclusive_area_m2: float = 0.0,
+        appraisal_price: int = 0,
+        reference_market_value: int = 0,
+    ) -> Dict[str, Any]:
+        """
+        지분매각(공유지분 경매) 여부를 다층적으로 정밀 판별하고,
+        제외 사유와 원본 텍스트 스니펫을 구조화하여 반환합니다.
+
+        감지 대상(매각물건명세서·사건 요약·비고란·물건 목록):
+        - 키워드: 지분매각, 지분경매, 공유지분, 지분전부, 지분일부, 우선매수신고, 공유자,
+                  공유물분할, 매각지분, 채무자/소유자 지분 등
+        - 분수 패턴: '○분의 ○'(아라비아/한글 숫자), 'N/M' (매각 대상 지분 비율)
+        - 오탐 방지: 대지권 지분(예: 대지권 26.95/1000), 대지권비율, 토지 지분 비율,
+                     대지지분 면적, 부정문, 날짜/층수/100%(1/1) 표기 배제
+        - 휴리스틱: 시세 대비 감정가 65% 이하 괴리, 서울 전용 50㎡+ 아파트 4억 미만 저감정가
+        """
+        combined_raw = " ".join(part.strip() for part in (address or "", text or "") if part and part.strip())
+        if combined_raw:
+            cleaned = CourtAuctionParser._mask_non_share_sale_phrases(combined_raw)
+
+            # 명시적 지분 비율 추출 (예: '2분의 1', '1/2', '이분의 일', '지분 50%')
+            ratio_str = ""
+            m_ratio = re.search(
+                r"(?:지분[^\d가-힣]{0,8}(\d+\s*(?:/|분의)\s*\d+|\d{1,2}(?:\.\d+)?\s*%)|(\d+\s*(?:/|분의)\s*\d+)\s*(?:지분|소유권|매각)|((?:이|삼|사|오|육|칠|팔|구|십)\s*분의\s*(?:일|이|삼|사|오|육|칠|팔|구)))",
+                cleaned,
+            )
+            if m_ratio:
+                ratio_str = (m_ratio.group(1) or m_ratio.group(2) or m_ratio.group(3) or "").strip()
+
+            explicit_patterns = [
+                r"지분\s*매각",
+                r"지분\s*경매",
+                r"지분\s*물건",
+                r"지분\s*입찰",
+                r"지분\s*이전",
+                r"지분\s*매수",
+                r"지분\s*만\s*매각",
+                r"지분\s*전부",
+                r"지분\s*일부",
+                r"매각\s*지분",
+                r"공유\s*지분",
+                r"일부\s*지분",
+                r"소유자\s*지분",
+                r"채무자\s*지분",
+                r"우선\s*매수\s*신고",
+                r"공유자\s*우선\s*매수",
+                r"공유물\s*분할",
+                r"공유자",
+                r"(?:\d+\s*분의\s*\d+|\d+\s*/\s*\d+)\s*지분",
+                r"지분\s*[:：\(]?\s*(?:\d+\s*분의\s*\d+|\d+\s*/\s*\d+|\d{1,2}(?:\.\d+)?\s*%)",
+                r"(?:이|삼|사|오|육|칠|팔|구|십)\s*분의\s*(?:일|이|삼|사|오|육|칠|팔|구)",
+            ]
+            matched_kw = ""
+            matched_span: Optional[Tuple[int, int]] = None
+            for pat in explicit_patterns:
+                m = re.search(pat, cleaned)
+                if m:
+                    matched_kw = m.group(0).strip()
+                    matched_span = (m.start(), m.end())
+                    break
+
+            # '○분의 ○' 아라비아 숫자 분수 패턴 (예: '2분의 1', '3분의 2', '10분의 3')
+            if not matched_kw:
+                for m in re.finditer(r"(?<![\d\.])(\d{1,5})\s*분의\s*(\d{1,5})(?![\d\.])", cleaned):
+                    denom = int(m.group(1))
+                    num = int(m.group(2))
+                    if denom <= 1 or num <= 0 or num >= denom:
+                        continue
+                    ctx_start = max(0, m.start() - 25)
+                    ctx_end = min(len(cleaned), m.end() + 25)
+                    ctx = cleaned[ctx_start:ctx_end]
+                    # 대지권/토지 대분모(1000 이상) 비율은 명시적 매각/소유권 지분 문맥이 없으면 제외
+                    if denom >= 1000 and not re.search(r"지분|매각|소유권|전유|건물|채무자|소유자|갑구", ctx):
+                        continue
+                    matched_kw = m.group(0).strip()
+                    matched_span = (m.start(), m.end())
+                    if not ratio_str:
+                        ratio_str = matched_kw
+                    break
+
+            # 'N/M' 매각 대상 지분 분수 패턴 (예: '매각대상 1/2', '건물 2/3', '전유부분 1/4', '(1/2)')
+            if not matched_kw:
+                sale_ctx_re = re.compile(
+                    r"지분|매각|경매|소유권|소유자|채무자|건물|전유|갑구|공유|일부|대상|목록|비고|중"
+                )
+                non_share_unit_re = re.compile(
+                    r"^\s*(?:층|평|㎡|m2|세대|동|호|년|월|일|회|차|명|건)"
+                )
+                for m in re.finditer(r"(?<![\d\.])(\d{1,3})\s*/\s*(\d{1,3})(?![\d\.])", cleaned):
+                    num = int(m.group(1))
+                    denom = int(m.group(2))
+                    if denom <= 1 or num <= 0 or num >= denom:
+                        continue
+                    after_txt = cleaned[m.end() : min(len(cleaned), m.end() + 10)]
+                    if non_share_unit_re.search(after_txt):
+                        continue
+                    ctx_start = max(0, m.start() - 28)
+                    ctx_end = min(len(cleaned), m.end() + 28)
+                    ctx = cleaned[ctx_start:ctx_end]
+                    in_parens = (
+                        m.start() > 0
+                        and m.end() < len(cleaned)
+                        and cleaned[m.start() - 1] in "([{"
+                        and cleaned[m.end()] in ")]}"
+                    )
+                    if sale_ctx_re.search(ctx) or (in_parens and denom <= 20):
+                        matched_kw = m.group(0).strip()
+                        matched_span = (m.start(), m.end())
+                        if not ratio_str:
+                            ratio_str = matched_kw
+                        break
+
+            # 주소 자체에 단독 '지분'이 명시된 경우 (대지지분/토지지분 제거 후)
+            if not matched_kw and address:
+                cleaned_addr = CourtAuctionParser._mask_non_share_sale_phrases(address)
+                m_addr = re.search(r"지분", cleaned_addr)
+                if m_addr:
+                    matched_kw = "소재지 지분 표기"
+                    matched_span = (m_addr.start(), m_addr.end())
+
+            if matched_kw:
+                ratio_desc = f" ({ratio_str})" if ratio_str and ratio_str not in matched_kw else ""
+                snippet = (
+                    CourtAuctionParser._extract_snippet(combined_raw, matched_span[0], matched_span[1])
+                    if matched_span
+                    else combined_raw[:120]
+                )
+                reason = (
+                    f"지분매각(공유지분 경매) 감지: '{matched_kw}'{ratio_desc} — "
+                    "100% 단독 소유권이 아니므로 원천 제외(EXCLUDED_SHARE_SALE · 공유자 우선매수신고권·일반 대출/전세 불가)"
+                )
+                return {
+                    "is_share_sale": True,
+                    "reason": reason,
+                    "snippet": snippet,
+                    "matched_keyword": matched_kw,
+                    "share_ratio": ratio_str,
+                    "source": "text_keyword",
+                }
+
+        # 2. 전체 시세 대비 감정가 과도 괴리 휴리스틱 (100% 시세 대비 감정가 65% 이하 -> 1/2, 1/3, 1/4 지분매각 강력 의심)
+        if (
+            reference_market_value >= 150_000_000
+            and appraisal_price > 0
+            and (appraisal_price / reference_market_value) <= 0.65
+        ):
+            pct = round((appraisal_price / reference_market_value) * 100, 1)
+            app_eok = appraisal_price / 100_000_000
+            mkt_eok = reference_market_value / 100_000_000
+            reason = (
+                f"지분매각(일부지분) 강력 의심: 법원 감정가({app_eok:.2f}억)가 추정 전체시세({mkt_eok:.2f}억)의 {pct}% 수준에 불과함 — "
+                "'초저가 급매물'이 아닌 일부 지분매각 여부(매각물건명세서) 필수 확인"
+            )
+            return {
+                "is_share_sale": True,
+                "reason": reason,
+                "snippet": f"감정가 {app_eok:.2f}억 / 기준시세 {mkt_eok:.2f}억 ({pct}%)",
+                "matched_keyword": "시세-감정가 괴리",
+                "share_ratio": "",
+                "source": "price_gap_heuristic",
+            }
+
+        # 3. 서울 소재 전용 50㎡ 이상 아파트의 극단적 저감정가(4억 원 미만) 감지
+        is_seoul = ("서울" in (address or ""))
+        if (
+            is_seoul
+            and "아파트" in (property_type or "")
+            and exclusive_area_m2 >= 50.0
+            and 0 < appraisal_price < 400_000_000
+        ):
+            app_eok = appraisal_price / 100_000_000
+            reason = (
+                f"지분매각(또는 감정가 이상) 강력 의심: 서울 소재 전용 {exclusive_area_m2}㎡ 아파트 감정가가 "
+                f"{app_eok:.2f}억 원(4억 미만)으로 일부 지분매각 가능성 매우 높음"
+            )
+            return {
+                "is_share_sale": True,
+                "reason": reason,
+                "snippet": f"{address} 전용 {exclusive_area_m2}㎡ 감정가 {app_eok:.2f}억",
+                "matched_keyword": "서울 아파트 저감정가",
+                "share_ratio": "",
+                "source": "seoul_low_appraisal_heuristic",
+            }
+
+        return {
+            "is_share_sale": False,
+            "reason": "",
+            "snippet": "",
+            "matched_keyword": "",
+            "share_ratio": "",
+            "source": "",
+        }
+
+    @staticmethod
+    def extract_original_exclusive_area_m2(
+        text: str = "",
+        fallback_area_m2: float = 0.0,
+    ) -> float:
+        """
+        시세 매칭 보호용 원 전용면적 추출기:
+        지분매각 물건의 경우 '전용면적 84.92㎡ 중 지분 1/2 (42.46㎡)' 또는
+        '매각지분면적 42.46㎡ (원 전용면적 84.92㎡)'처럼 매각 지분 면적과 원 전용면적이 혼재할 수 있으므로,
+        매각 지분 면적이 아닌 등기/건축물대장상의 원 전용면적(전체 전유부분 면적)을 우선 반환합니다.
+        """
+        raw = (text or "").strip()
+        if raw:
+            # 1) 명시적 원 전용면적 / 등기·건축물대장상 전용면적 우선
+            explicit_orig_patterns = [
+                r"(?:원\s*전용(?:면적)?|등기(?:부)?상\s*전용(?:면적)?|건축물대장상\s*전용(?:면적)?|전체\s*전용(?:면적)?|전유부분(?:면적)?)\s*[:：\(]?\s*(\d{1,3}(?:\.\d{1,2})?)\s*(?:㎡|m2)",
+                # '전용면적 84.92㎡ 중 지분 1/2 (42.46㎡)' 형태에서 '중' 앞의 전체 면적
+                r"(?:전용(?:면적)?|건물(?:면적)?)\s*[:：]?\s*(\d{1,3}(?:\.\d{1,2})?)\s*(?:㎡|m2)\s*중",
+                # 일반 '전용면적 84.92㎡' (단, '매각지분면적/지분면적' 직후는 제외)
+                r"(?<!지분)(?<!매각)전용(?:면적)?\s*[:：]?\s*(\d{1,3}(?:\.\d{1,2})?)\s*(?:㎡|m2)",
+            ]
+            for pat in explicit_orig_patterns:
+                m = re.search(pat, raw)
+                if m:
+                    val = float(m.group(1))
+                    if 10.0 <= val <= 500.0:
+                        return val
+
+            # 2) '84.92㎡ 중 42.46㎡' 패턴에서 앞의 전체 면적 보존 (대지/토지 문맥 제외)
+            for m in re.finditer(r"(\d{1,3}(?:\.\d{1,2})?)\s*(?:㎡|m2)\s*중\s*(?:지분|[\d\.]+|\d+\s*(?:/|분의)\s*\d+)", raw):
+                prefix = raw[max(0, m.start() - 12) : m.start()]
+                if any(k in prefix for k in ("대지", "토지", "임야", "전 ", "답 ")):
+                    continue
+                val = float(m.group(1))
+                if 10.0 <= val <= 500.0:
+                    return val
+
+        return float(fallback_area_m2 or 0.0)
+
+    @staticmethod
+    def detect_share_auction(
+        text: str = "",
+        address: str = "",
+        property_type: str = "",
+        exclusive_area_m2: float = 0.0,
+        appraisal_price: int = 0,
+        reference_market_value: int = 0,
+    ) -> Tuple[bool, str]:
+        """
+        지분매각(공유지분 경매) 여부를 다층적으로 정밀 판별합니다. (기존 2-tuple 반환 호환 래퍼)
+        상세 스니펫/매칭 키워드가 필요할 경우 analyze_share_sale()을 사용하세요.
+        """
+        info = CourtAuctionParser.analyze_share_sale(
+            text=text,
+            address=address,
+            property_type=property_type,
+            exclusive_area_m2=exclusive_area_m2,
+            appraisal_price=appraisal_price,
+            reference_market_value=reference_market_value,
+        )
+        return bool(info["is_share_sale"]), str(info["reason"])
+
+    @staticmethod
     def parse_occupancy_and_rights(html_or_text: str) -> Dict[str, Any]:
         soup = BeautifulSoup(html_or_text, "lxml")
         text = soup.get_text(" ", strip=True)
+
+        # 0. 지분매각(공유지분 경매) 여부 감지 (확장 키워드 + 오탐 방지 + 원본 스니펫 보존)
+        share_info = CourtAuctionParser.analyze_share_sale(text=text)
+        is_share_auction = bool(share_info["is_share_sale"])
+        share_ratio_note = str(share_info["reason"])
+        share_sale_snippet = str(share_info["snippet"])
 
         # 1. 임차인 유무 및 소유자 점유 판별
         has_tenant = True
@@ -70,7 +387,7 @@ class CourtAuctionParser:
             has_tenant = False
             occupant_type = "소유자"
 
-        # 2. 권리상 하자 유무 판별 (인수 권리 / 유치권 / 법정지상권 / 대항력 임차인 / 가처분)
+        # 2. 권리상 하자 유무 판별 (인수 권리 / 유치권 / 법정지상권 / 대항력 임차인 / 가처분 / 지분매각)
         defect_patterns = [
             r"유치권\s*신고(?!\s*없음)",
             r"법정지상권\s*성립",
@@ -89,7 +406,7 @@ class CourtAuctionParser:
         ]
 
         has_rights_defect = False
-        if any(re.search(pat, text) for pat in defect_patterns):
+        if is_share_auction or any(re.search(pat, text) for pat in defect_patterns):
             has_rights_defect = True
         elif any(re.search(pat, text) for pat in clean_rights_patterns):
             has_rights_defect = False
@@ -123,6 +440,11 @@ class CourtAuctionParser:
             "has_tenant": has_tenant,
             "occupant_type": occupant_type,
             "has_rights_defect": has_rights_defect,
+            "is_share_auction": is_share_auction,
+            "is_share_sale": is_share_auction,
+            "share_ratio_note": share_ratio_note,
+            "share_sale_reason": share_ratio_note,
+            "share_sale_snippet": share_sale_snippet,
             "unpaid_mgmt_fee": unpaid_mgmt_fee,
             "unpaid_mgmt_months": unpaid_mgmt_months,
         }
@@ -372,7 +694,7 @@ class CourtAuctionParser:
 
 
 class DiscoScraper:
-    """① 디스코 (disco.re): 지도에서 실제 팔린 가격 파싱 및 스크래핑"""
+    """① 디스코: 지도에서 실제 팔린 가격 파싱 및 스크래핑"""
 
     @staticmethod
     def parse_response(payload: Dict[str, Any]) -> DiscoData:
@@ -394,12 +716,12 @@ class DiscoScraper:
             recent_sold_case=recent_case,
             price_per_pyeong=pyeong_price,
             distance_m=dist,
-            source_url=payload.get("source_url", "https://www.disco.re"),
+            source_url=payload.get("source_url") or settings.DISCO_BASE_URL,
         )
 
 
 class MolitScraper:
-    """② 국토부 실거래 (rt.molit.go.kr): 그 동네 거래 통째로 받기 (XML OpenAPI & JSON 파서)"""
+    """② 국토부 실거래: 그 동네 거래 통째로 받기 (XML OpenAPI & JSON 파서)"""
 
     @staticmethod
     def parse_openapi_xml(
@@ -473,15 +795,16 @@ class MolitScraper:
     ) -> str:
         """국토부 실거래가 OpenAPI 실시간 호출 (API 키가 설정되어 있을 때 실제 응답 반환, 실패 시 빈 XML 반환)"""
         api_key = settings.MOLIT_API_KEY
-        if not api_key or len(lawd_cd) < 5:
+        api_base = settings.MOLIT_API_BASE_URL
+        if not api_key or not api_base or len(lawd_cd) < 5:
             return "<response><body><items></items></body></response>"
 
         if "다세대" in property_type or "빌라" in property_type or "연립" in property_type:
-            endpoint = "https://apis.data.go.kr/1613000/RTMSDataSvcRHTrade/getRTMSDataSvcRHTrade"
+            endpoint = f"{api_base}/RTMSDataSvcRHTrade/getRTMSDataSvcRHTrade"
         elif "오피스텔" in property_type:
-            endpoint = "https://apis.data.go.kr/1613000/RTMSDataSvcOffiTrade/getRTMSDataSvcOffiTrade"
+            endpoint = f"{api_base}/RTMSDataSvcOffiTrade/getRTMSDataSvcOffiTrade"
         else:
-            endpoint = "https://apis.data.go.kr/1613000/RTMSDataSvcAptTrade/getRTMSDataSvcAptTrade"
+            endpoint = f"{api_base}/RTMSDataSvcAptTrade/getRTMSDataSvcAptTrade"
 
         try:
             with httpx.Client(headers=DEFAULT_HEADERS, timeout=5.0) as client:
@@ -503,7 +826,7 @@ class MolitScraper:
 
 
 class AsilScraper:
-    """③ 아실 (asil.kr): 재개발 구역도 + 경매물건 교차 파서"""
+    """③ 아실: 재개발 구역도 + 경매물건 교차 파서"""
 
     @staticmethod
     def parse_zone_html(html_text: str) -> AsilData:
@@ -574,7 +897,7 @@ class AsilScraper:
 
 
 class BdsPlanetScraper:
-    """④ 부동산플래닛 (bdsplanet.com): 건물이 몇 년 됐는지 (준공연도 및 노후도 파서 & 네이버부동산/포털 준공연도 교차검증)"""
+    """④ 부동산플래닛: 건물이 몇 년 됐는지 (준공연도 및 노후도 파서 & 네이버부동산/포털 준공연도 교차검증)"""
 
     KNOWN_COMPLEX_APPROVAL_DATES: Dict[str, Tuple[str, int]] = {
         "장자울아파트": ("2004-03-15", 7),
@@ -622,6 +945,178 @@ class BdsPlanetScraper:
         "서초동 1330-4": ("2010-08-20", 19),
         "아르누보씨티2": ("2010-08-20", 19),
     }
+
+    KNOWN_COMPLEX_HOUSEHOLDS: Dict[str, int] = {
+        # 500세대 이상 대단지 (네이버부동산·건축물대장 실증 데이터)
+        "헬리오시티": 9510,
+        "송파대로 345": 9510,
+        "올림픽선수기자촌": 5540,
+        "방이동 89": 5540,
+        "DMC파크뷰자이": 4300,
+        "디엠씨파크뷰자이": 4300,
+        "남가좌동 385": 4300,
+        "마포래미안푸르지오": 3885,
+        "아현동 777": 3885,
+        "관악푸르지오": 2496,
+        "봉천동 1717": 2496,
+        "행당한진타운": 2123,
+        "래미안장안2차": 1786,
+        "래미안 장안 2차": 1786,
+        "장안벚꽃로 167": 1786,
+        "행원마을동아솔레시티": 1701,
+        "동아솔레시티": 1701,
+        "영통동 963-2": 1616,
+        "신성신안쌍용진흥": 1616,
+        "힐스테이트다산": 1283,
+        "다산순환로 365": 1283,
+        "다산동 6092": 1283,
+        "휘경리오포레": 1224,
+        "휘경동 57": 1224,
+        "더샵판교퍼스트파크": 1223,
+        "백현동 608": 1223,
+        "상계주공": 1200,
+        "상도더샵": 1122,
+        "상도더샾": 1122,
+        "상도동 521": 1122,
+        "동탄자이파밀리에": 1067,
+        "동탄호수자이파밀리에": 1067,
+        "신내7단지": 818,
+        "신내동 654": 818,
+        "진로아파트": 818,
+        "미리내마을": 756,
+        "중동 1152": 756,
+        "한솔리치빌1단지": 747,
+        "덕풍동 681": 747,
+        "이편한세상광진그랜드파크": 730,
+        "e편한세상광진그랜드파크": 730,
+        "광진그랜드파크": 730,
+        "구의동 680": 730,
+        "공덕래미안": 597,
+        "공덕동 465": 597,
+        "오남아이파크": 584,
+        "오남리 891": 584,
+        "강남데시앙파크": 546,
+        "세곡동 525": 546,
+        # 500세대 미만 단지 (오탐 방지용 실증 수치)
+        "수서한아름": 498,
+        "수서동 712": 498,
+        "다산아이파크": 467,
+        "다산동 6031": 467,
+        "수원동마을쌍용스윗닷홈": 465,
+        "상하동 652": 465,
+        "신림동 1700": 171,
+        "라이프아파트": 171,
+        "둔촌동 135-1": 160,
+        "현대3차": 160,
+        "장자울아파트": 18,
+        "신사동 593-21": 18,
+    }
+
+    @staticmethod
+    def extract_household_count_from_text(text: str) -> int:
+        """
+        텍스트(경매 스니펫, 네이버부동산 단지정보, 아실 요약 등)에서 단지 총 세대수를 추출합니다.
+        '전입세대', '1세대', '세대주/세대원' 등의 오탐을 배제하고 10~20,000 범위의 단지 세대수만 반환합니다.
+        """
+        if not text:
+            return 0
+        cleaned = re.sub(r"전입\s*세대[^\d]{0,10}", " ", text)
+        # 패턴 1: '총 1,234세대', '총세대수 9510세대', '아파트 1,067세대', '단지 730세대'
+        for m in re.finditer(
+            r"(?:총\s*세대수|총\s*세대|총|관심단지\s*(?:아파트|주상복합|오피스텔)?|아파트|주상복합|단지)[^\d]{0,8}(\d{1,2},\d{3}|\d{2,5})\s*세대(?![주원])",
+            cleaned,
+        ):
+            val = int(m.group(1).replace(",", ""))
+            if 10 <= val <= 20000:
+                return val
+
+        # 패턴 2: 일반적인 '9,510세대' 또는 '546세대' (단, 앞에 '전입'/'임차'/'거주'/'소유자' 등이 없는 경우)
+        candidates: List[int] = []
+        for m in re.finditer(r"(\d{1,2},\d{3}|\d{2,5})\s*세대(?![주원])", cleaned):
+            start = max(0, m.start() - 10)
+            prefix = cleaned[start:m.start()]
+            if any(bad in prefix for bad in ("전입", "임차", "소유자", "채무자", "점유", "미납")):
+                continue
+            val = int(m.group(1).replace(",", ""))
+            if 10 <= val <= 20000:
+                candidates.append(val)
+        return max(candidates) if candidates else 0
+
+    @classmethod
+    def verify_household_count(
+        cls,
+        address: str,
+        complex_name: str = "",
+        auction_snippets: str = "",
+        asil_text: str = "",
+        fallback_households: int = 0,
+        enable_network: bool = True,
+    ) -> int:
+        """
+        소재지·단지명·스니펫·네이버부동산 검색을 교차 검증하여 아파트 단지의 총 세대수를 반환합니다.
+        """
+        addr_norm = (address or "").strip()
+        comp_norm = (complex_name or "").strip()
+        combined_name = f"{addr_norm} {comp_norm}"
+        combined_compact = re.sub(r"\s+", "", combined_name)
+
+        # 1) 주요 단지 실증 사전 매칭
+        for kw, cnt in cls.KNOWN_COMPLEX_HOUSEHOLDS.items():
+            kw_compact = re.sub(r"\s+", "", kw)
+            if kw in combined_name or (len(kw_compact) >= 4 and kw_compact in combined_compact):
+                return cnt
+
+        # 2) 경매 스니펫 및 아실 코멘트에서 세대수 추출
+        for src_text in (auction_snippets, asil_text):
+            extracted = cls.extract_household_count_from_text(src_text)
+            if extracted > 0:
+                return extracted
+
+        if fallback_households and fallback_households > 0:
+            return int(fallback_households)
+
+        # 3) 네이버부동산 단지검색 / 네이버 통합검색 실시간 세대수 추출
+        if enable_network and len(addr_norm) >= 5:
+            core_addr, extracted_comp = NaverLandScraper.extract_core_address_and_complex(addr_norm)
+            query_comp = comp_norm if (comp_norm and len(comp_norm) >= 3) else extracted_comp
+            if query_comp and len(query_comp) >= 3 and settings.NAVER_LAND_MOBILE_BASE_URL:
+                try:
+                    with httpx.Client(headers=DEFAULT_HEADERS, timeout=4.0, follow_redirects=True) as client:
+                        resp = client.get(f"{settings.NAVER_LAND_MOBILE_BASE_URL}/search/result/{query_comp}")
+                        if resp.status_code == 200 and "검색결과가 없습니다" not in resp.text:
+                            soup = BeautifulSoup(resp.text, "lxml")
+                            txt = soup.get_text(" ", strip=True)
+                            m_land = re.search(
+                                r"관심단지\s*(?:아파트|주상복합)\s*([0-9,]+)\s*세대",
+                                txt,
+                            )
+                            if m_land:
+                                val = int(m_land.group(1).replace(",", ""))
+                                if 10 <= val <= 20000:
+                                    return val
+                            extracted = cls.extract_household_count_from_text(txt)
+                            if extracted > 0:
+                                return extracted
+                except Exception:
+                    pass
+
+            if core_addr and settings.NAVER_SEARCH_BASE_URL:
+                try:
+                    with httpx.Client(headers=DEFAULT_HEADERS, timeout=4.0, follow_redirects=True) as client:
+                        resp = client.get(
+                            settings.NAVER_SEARCH_BASE_URL,
+                            params={"query": f"{core_addr} 아파트 세대수"},
+                        )
+                        if resp.status_code == 200:
+                            soup = BeautifulSoup(resp.text, "lxml")
+                            txt = soup.get_text(" ", strip=True)
+                            extracted = cls.extract_household_count_from_text(txt)
+                            if extracted > 0:
+                                return extracted
+                except Exception:
+                    pass
+
+        return int(fallback_households or 0)
 
     @staticmethod
     def extract_total_floors_from_text(text: str) -> int:
@@ -687,10 +1182,10 @@ class BdsPlanetScraper:
         # 4) 네이버부동산 단지정보 / 통합검색을 통한 실시간 사용승인일 및 지상층수 검증
         if enable_network and len(addr_norm) >= 5:
             core_addr, comp_name = NaverLandScraper.extract_core_address_and_complex(addr_norm)
-            if comp_name and len(comp_name) >= 3:
+            if comp_name and len(comp_name) >= 3 and settings.NAVER_LAND_MOBILE_BASE_URL:
                 try:
                     with httpx.Client(headers=DEFAULT_HEADERS, timeout=4.0, follow_redirects=True) as client:
-                        resp = client.get(f"https://m.land.naver.com/search/result/{comp_name}")
+                        resp = client.get(f"{settings.NAVER_LAND_MOBILE_BASE_URL}/search/result/{comp_name}")
                         if resp.status_code == 200 and "검색결과가 없습니다" not in resp.text:
                             soup = BeautifulSoup(resp.text, "lxml")
                             txt = soup.get_text(" ", strip=True)
@@ -708,11 +1203,11 @@ class BdsPlanetScraper:
                 except Exception:
                     pass
 
-            if core_addr:
+            if core_addr and settings.NAVER_SEARCH_BASE_URL:
                 try:
                     with httpx.Client(headers=DEFAULT_HEADERS, timeout=4.0, follow_redirects=True) as client:
                         resp = client.get(
-                            "https://search.naver.com/search.naver",
+                            settings.NAVER_SEARCH_BASE_URL,
                             params={"query": f"{core_addr} 사용승인일 세대수 층수"},
                         )
                         if resp.status_code == 200:
@@ -747,6 +1242,7 @@ class BdsPlanetScraper:
         total_floors: int,
         structure_type: str = "철근콘크리트조",
         reference_year: int = 2026,
+        household_count: int = 0,
     ) -> BdsPlanetData:
         built_year = int(approval_date.split("-")[0])
         age = max(0, reference_year - built_year)
@@ -765,13 +1261,14 @@ class BdsPlanetScraper:
             built_year=built_year,
             building_age_years=age,
             total_floors=total_floors,
+            household_count=max(0, int(household_count or 0)),
             structure_type=structure_type,
             age_condition_grade=grade,
         )
 
 
 class OfficialPriceScraper:
-    """⑤ 공시가격알리미 (realtyprice.kr): 공시가격 조회 및 전세보증보험 한도(공시가 × 126%, 10월 기준) 계산기"""
+    """⑤ 공시가격알리미: 공시가격 조회 및 전세보증보험 한도(공시가 × 126%, 10월 기준) 계산기"""
 
     @staticmethod
     def calculate_insurance_limit(
@@ -793,7 +1290,7 @@ class OfficialPriceScraper:
 
 
 class NaverLandScraper:
-    """⑥ 네이버부동산 (new.land.naver.com / fin.land.naver.com): 현재 단지/인근 매매·전세 호가 파서 및 물건종류(아파트 vs 오피스텔 vs 다세대) 교차 재검증기"""
+    """⑥ 네이버부동산: 현재 단지/인근 매매·전세 호가 파서 및 물건종류(아파트 vs 오피스텔 vs 다세대) 교차 재검증기"""
 
     APT_BRAND_KEYWORDS = (
         "아파트",
@@ -887,7 +1384,7 @@ class NaverLandScraper:
         enable_network: bool = True,
     ) -> Tuple[str, str]:
         """
-        수집 후 네이버부동산(fin.land.naver.com / m.land.naver.com) 및 포털 부동산 단지 정보와
+        수집 후 네이버부동산 및 포털 부동산 단지 정보와
         소재지/단지명/동호수/전용면적을 교차 대조하여 '오피스텔'로 오인식된 '아파트' 등을 정확히 재분류합니다.
 
         Returns:
@@ -913,15 +1410,15 @@ class NaverLandScraper:
         naver_land_evidence = ""
 
         if enable_network and core_addr and len(core_addr) >= 4:
-            # 2-A) m.land.naver.com / fin.land.naver.com 직접 단지 매칭 시도
-            if extracted_bldg and len(extracted_bldg) >= 3:
+            # 2-A) 네이버부동산 모바일 직접 단지 매칭 시도
+            if extracted_bldg and len(extracted_bldg) >= 3 and settings.NAVER_LAND_MOBILE_BASE_URL:
                 try:
                     with httpx.Client(headers=DEFAULT_HEADERS, timeout=4.0, follow_redirects=True) as client:
-                        resp = client.get(f"https://m.land.naver.com/search/result/{extracted_bldg}")
+                        resp = client.get(f"{settings.NAVER_LAND_MOBILE_BASE_URL}/search/result/{extracted_bldg}")
                         if resp.status_code == 200 and "검색결과가 없습니다" not in resp.text:
                             soup = BeautifulSoup(resp.text, "lxml")
                             land_txt = soup.get_text(" ", strip=True)
-                            # fin.land.naver.com 단지 헤더 패턴: "관심단지 아파트 1,067세대" 또는 "관심단지 오피스텔 440세대"
+                            # 단지 헤더 패턴: "관심단지 아파트 1,067세대" 또는 "관심단지 오피스텔 440세대"
                             m_complex_type = re.search(
                                 r"관심단지\s*(아파트|오피스텔|주상복합|연립|다세대|빌라)\s*[0-9,]*세대",
                                 land_txt,
@@ -941,12 +1438,12 @@ class NaverLandScraper:
                     pass
 
             # 2-B) 네이버 통합검색 (소재지 + 단지명 + 세대수/부동산) 기반 아파트 vs 오피스텔 빈도·문맥 검증
-            if not naver_land_type:
+            if not naver_land_type and settings.NAVER_SEARCH_BASE_URL:
                 try:
                     query = f"{core_addr} 세대수 용적률"
                     with httpx.Client(headers=DEFAULT_HEADERS, timeout=4.0, follow_redirects=True) as client:
                         resp = client.get(
-                            "https://search.naver.com/search.naver",
+                            settings.NAVER_SEARCH_BASE_URL,
                             params={"query": query},
                         )
                         if resp.status_code == 200:
@@ -1131,18 +1628,30 @@ COURT_CODE_MAP: Dict[str, str] = {
     "서울강서지원": "000212",
     "서울북부지방법원": "000213",
     "서울북부지법": "000213",
-    "서울서부지방법원": "000214",
-    "서울서부지법": "000214",
-    "의정부지방법원": "000215",
-    "의정부지방법원 고양지원": "000216",
+    "의정부지방법원": "000214",
+    "의정부지법": "000214",
+    "서울서부지방법원": "000215",
+    "서울서부지법": "000215",
+    "의정부지방법원 고양지원": "214807",
+    "고양지원": "214807",
+    "의정부지방법원 남양주지원": "214804",
+    "남양주지원": "214804",
     "인천지방법원": "000240",
+    "인천지법": "000240",
     "인천지방법원 부천지원": "000241",
+    "부천지원": "000241",
     "수원지방법원": "000250",
+    "수원지법": "000250",
     "수원지방법원 성남지원": "000251",
+    "성남지원": "000251",
     "수원지방법원 여주지원": "000252",
+    "여주지원": "000252",
     "수원지방법원 평택지원": "000253",
-    "수원지방법원 안산지원": "000254",
-    "수원지방법원 안양지원": "000255",
+    "평택지원": "000253",
+    "수원지방법원 안산지원": "250826",
+    "안산지원": "250826",
+    "수원지방법원 안양지원": "000254",
+    "안양지원": "000254",
 }
 
 
