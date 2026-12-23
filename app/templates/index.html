@@ -98,23 +98,32 @@
             핵심 조건: <strong class="text-emerald-300">임차인 없음 · 소유자 거주 중 · 권리상 하자 없음 · 미납관리비 검증</strong> + <strong class="text-sky-300">6대 부동산 데이터 교차분석 & 낙찰가 추적</strong>
           </p>
         </div>
-        <div class="flex flex-wrap items-center gap-1.5 md:gap-2.5">
-          <button onclick="switchMainView('summary')" id="btn-header-summary"
-            class="px-2.5 py-1.5 md:px-4 md:py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs md:text-sm font-extrabold text-white shadow-lg shadow-emerald-600/25 transition flex items-center gap-1">
-            <span>📑</span> <span>간편 요약표 한눈에 보기 ({{ stats.summary_count }})</span>
+        <div class="flex flex-wrap items-center gap-1.5 md:gap-2">
+          <!-- 어디서든 사건번호 즉시 분석 점프바 -->
+          <form onsubmit="quickJumpCaseSearch(event)" class="flex items-center bg-slate-950/90 border border-slate-700 focus-within:border-emerald-500 rounded-lg overflow-hidden">
+            <input type="text" id="header-quick-case-input" placeholder="사건번호 빠른검색 (예: 2025타경2577)"
+              class="w-40 sm:w-48 bg-transparent px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:outline-none" />
+            <button type="submit"
+              class="px-2.5 py-1.5 bg-emerald-600/80 hover:bg-emerald-500 text-xs font-bold text-white transition" title="사건번호 정밀분석 바로 이동">
+              🔎
+            </button>
+          </form>
+          <!-- 독립 수집기 워커 실시간 상태 & 데이터 최신화 센터 버튼 -->
+          <button type="button" onclick="openCollectorCenterModal()" id="btn-collector-status"
+            class="px-2.5 py-1.5 md:px-3.5 md:py-2 rounded-lg bg-slate-800/95 hover:bg-slate-700 border border-emerald-500/40 text-xs md:text-sm font-semibold text-slate-100 transition flex items-center gap-1.5"
+            title="독립 수집기 워커 상태 · 스케줄 · 수동 최신화 센터 열기">
+            <span id="collector-pill-dot" class="inline-block w-2 h-2 rounded-full bg-slate-400"></span>
+            <span id="collector-pill-text">수집기 상태 확인 중...</span>
           </button>
           <button onclick="openBulkAiModal(true)" id="btn-bulk-ai"
-            class="px-2.5 py-1.5 md:px-4 md:py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs md:text-sm font-semibold text-white shadow-lg shadow-indigo-600/25 transition flex items-center gap-1">
-            <span>🤖</span> <span>매력 매물 전체 AI 토론용 텍스트 추출</span>
-          </button>
-          <button onclick="runScrapePipeline()" id="btn-scrape"
-            class="px-2.5 py-1.5 md:px-4 md:py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs md:text-sm font-medium text-slate-200 transition flex items-center gap-1">
-            <span>🔄</span> <span>6대 사이트 스크래핑 & 재분석</span>
+            class="px-2.5 py-1.5 md:px-3.5 md:py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs md:text-sm font-semibold text-white shadow-lg shadow-indigo-600/25 transition flex items-center gap-1">
+            <span>🤖</span> <span>AI 브리핑 추출</span>
           </button>
           <button onclick="sendTelegramReport()" id="btn-telegram"
-            class="px-2.5 py-1.5 md:px-4 md:py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs md:text-sm font-semibold text-white shadow-lg shadow-sky-600/25 transition flex items-center gap-1">
-            <span>✈️</span> <span>텔레그램으로 추천 리포트 전송</span>
+            class="px-2.5 py-1.5 md:px-3.5 md:py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs md:text-sm font-semibold text-white shadow-lg shadow-sky-600/25 transition flex items-center gap-1">
+            <span>✈️</span> <span>텔레그램 전송</span>
           </button>
+          <button onclick="runScrapePipeline()" id="btn-scrape" class="hidden" aria-hidden="true">재수집</button>
         </div>
       </div>
 
@@ -2673,18 +2682,23 @@
     }
 
     async function runScrapePipeline() {
-      const btn = document.getElementById('btn-scrape');
-      btn.disabled = true;
-      btn.innerHTML = '⏳ 6대 사이트 파싱 중...';
       try {
         const res = await fetch('/api/scrape', { method: 'POST' });
         const data = await res.json();
-        showToast(`✅ 6대 사이트 스크래핑 및 권리/미납관리비 분석 완료! (수집 ${data.total_scraped}건 중 매력 매물 ${data.attractive_count}건 추출)`);
-        setTimeout(() => location.reload(), 900);
+        if (data.ok && data.job_id) {
+          showToast(`🔄 수집기 워커에 전체 데이터 최신화 요청 등록 (Job #${data.job_id}) — 완료 시 자동 반영됩니다.`);
+          refreshCollectorStatus();
+          pollCollectorJob(data.job_id, {
+            onDone: (job) => {
+              showToast(`✅ ${job.progress_message || '전체 데이터 최신화 완료!'}`);
+              refreshCollectorStatus();
+              setTimeout(() => location.reload(), 1200);
+            },
+            onError: (msg) => showToast(`❌ 수집 오류: ${msg}`, true),
+          });
+        }
       } catch (e) {
-        showToast('스크래핑 실행 중 오류가 발생했습니다.', true);
-      } finally {
-        btn.disabled = false;
+        showToast('수집기 트리거 요청 중 오류가 발생했습니다.', true);
       }
     }
 
@@ -3516,19 +3530,32 @@
           body: JSON.stringify({ enable_network: true }),
         });
         const data = await res.json();
-        if (data.ok) {
-          showToast(`✅ 검색 사건 ${data.synced_count}건의 최신 진행·낙찰 현황 업데이트 완료! (낙찰 완료 ${data.sold_count}건 / 진행 중 ${data.active_count}건)`, true);
-          setTimeout(() => window.location.reload(), 900);
-        } else {
-          showToast('❌ 동기화 중 오류가 발생했습니다.', false);
+        if (data.ok && data.job_id) {
+          showToast(`🔄 수집기 워커에 검색사건 낙찰·유찰 동기화를 요청했습니다 (Job #${data.job_id}).`, false);
+          refreshCollectorStatus();
+          pollCollectorJob(data.job_id, {
+            onProgress: (job) => {
+              if (btn) btn.innerHTML = `<span>⏳</span> <span>${job.progress_message || '동기화 진행 중...'}</span>`;
+            },
+            onDone: (job) => {
+              showToast(`✅ ${job.progress_message || '검색 사건 진행·낙찰 현황 동기화 완료!'}`, false);
+              if (btn) { btn.disabled = false; btn.innerHTML = origHtml; }
+              setTimeout(() => window.location.reload(), 1000);
+            },
+            onError: (msg) => {
+              showToast(`❌ 동기화 오류: ${msg}`, true);
+              if (btn) { btn.disabled = false; btn.innerHTML = origHtml; }
+            },
+          });
+          return;
         }
+        showToast('❌ 동기화 요청 등록에 실패했습니다.', true);
       } catch (e) {
-        showToast('❌ 서버 통신 오류: ' + e, false);
-      } finally {
-        if (btn) {
-          btn.disabled = false;
-          btn.innerHTML = origHtml;
-        }
+        showToast('❌ 서버 통신 오류: ' + e, true);
+      }
+      if (btn) {
+        btn.disabled = false;
+        btn.innerHTML = origHtml;
       }
     }
 
@@ -3542,9 +3569,15 @@
           body: JSON.stringify({ case_no: caseNo, item_no: itemNo, enable_network: true }),
         });
         const data = await res.json();
-        if (data.ok) {
-          showToast(`✅ [${caseNo} (물건번호 ${itemNo})] 최신 진행·낙찰 현황 동기화 완료!`, true);
-          setTimeout(() => window.location.reload(), 800);
+        if (data.ok && data.job_id) {
+          refreshCollectorStatus();
+          pollCollectorJob(data.job_id, {
+            onDone: () => {
+              showToast(`✅ [${caseNo} (물건번호 ${itemNo})] 최신 진행·낙찰 현황 동기화 완료!`, false);
+              setTimeout(() => window.location.reload(), 900);
+            },
+            onError: (msg) => showToast(`❌ 동기화 오류: ${msg}`, true),
+          });
         }
       } catch (e) {
         showToast('❌ 동기화 실패: ' + e, false);
@@ -4940,20 +4973,34 @@
     async function syncAllMapCourtStatus() {
       const btn = document.getElementById('am-btn-sync-status');
       if (btn) btn.disabled = true;
-      showAmStatusBar('대법원 법원경매정보에서 낙찰·종료·차기 매각기일 최신 상태를 동기화 중...', true);
+      showAmStatusBar('수집기 워커에 대법원 최신 상태 동기화를 요청 중...', true);
       try {
         const res = await fetch('/api/map/sync-status', { method: 'POST' });
         const data = await res.json();
-        await loadAllMapProperties();
-        amState.didInitialFit = false;
-        fitAmMapBounds();
-        showAmStatusBar(data.message || '대법원 최신 상태 동기화 완료!', false);
-        setTimeout(() => showAmStatusBar('', false), 4500);
+        if (data.ok && data.job_id) {
+          showAmStatusBar(data.message || `수집기 워커에서 동기화 진행 중 (Job #${data.job_id})...`, true);
+          refreshCollectorStatus();
+          pollCollectorJob(data.job_id, {
+            onProgress: (job) => showAmStatusBar(job.progress_message || '대법원 최신 상태 동기화 중...', true),
+            onDone: async (job) => {
+              await loadAllMapProperties();
+              amState.didInitialFit = false;
+              fitAmMapBounds();
+              showAmStatusBar(job.progress_message || '대법원 최신 상태 동기화 완료!', false);
+              if (btn) btn.disabled = false;
+              setTimeout(() => showAmStatusBar('', false), 4500);
+            },
+            onError: (msg) => {
+              showAmStatusBar('대법원 상태 동기화 오류: ' + msg, false);
+              if (btn) btn.disabled = false;
+            },
+          });
+          return;
+        }
       } catch (e) {
         showAmStatusBar('대법원 상태 동기화 실패: ' + e.message, false);
-      } finally {
-        if (btn) btn.disabled = false;
       }
+      if (btn) btn.disabled = false;
     }
 
     function updateAmGeoBadge() {
@@ -6007,6 +6054,325 @@
     } else if (window.location.hash === '#curated') {
       window.addEventListener('DOMContentLoaded', () => switchMainView('curated'));
     }
+
+    // =========================================================================
+    // 독립 수집기 워커 상태 배지 · 데이터 최신화 센터 모달 · 빠른 사건 검색
+    // =========================================================================
+    const COLLECTOR_JOB_LABELS = {
+      residential_sync: '🏛️ 서울·경기 주거용 경매 수집',
+      country_house_sync: '🏡 서울·경기 전원주택 수집',
+      country_house_enrich: '🏡 전원주택 상세·썸네일 보강',
+      status_sync: '⚖️ 대법원 낙찰·유찰 상태 동기화',
+      case_enrich: '🔎 사건번호 정밀 수집',
+      full_refresh: '✨ 전체 데이터 일괄 갱신',
+    };
+
+    const COLLECTOR_SCHED_LABELS = {
+      sched_daily_residential_sync: '매일 09:00 · 주거용 경매 수집',
+      sched_daily_status_sync: '매일 17:30 · 당일 개찰 상태 동기화',
+      sched_weekly_country_house_sync: '매주 일 04:00 · 전원주택 무음 수집',
+      sched_weekly_full_refresh: '매주 월 08:45 · 주간 전체 갱신',
+    };
+
+    let collectorStatusTimer = null;
+
+    function quickJumpCaseSearch(ev) {
+      ev.preventDefault();
+      const input = document.getElementById('header-quick-case-input');
+      const raw = (input ? input.value : '').trim();
+      if (!raw) return;
+      switchMainView('main');
+      const targetInput = document.getElementById('case-no-input');
+      if (targetInput) {
+        targetInput.value = raw;
+      }
+      const analyzerSec = document.getElementById('case-analyzer-section');
+      if (analyzerSec) {
+        analyzerSec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      if (typeof runCaseAnalysis === 'function') {
+        runCaseAnalysis(false);
+      }
+    }
+
+    function pollCollectorJob(jobId, { onProgress, onDone, onError } = {}) {
+      let attempts = 0;
+      const timer = setInterval(async () => {
+        attempts += 1;
+        try {
+          const res = await fetch(`/api/jobs/${jobId}`);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          const job = data.job || {};
+          if (job.status === 'PENDING' || job.status === 'RUNNING') {
+            if (onProgress) onProgress(job);
+            if (attempts >= 300) {
+              clearInterval(timer);
+            }
+            return;
+          }
+          clearInterval(timer);
+          refreshCollectorStatus();
+          if (job.status === 'DONE') {
+            if (onDone) onDone(job);
+          } else {
+            if (onError) onError(job.error_message || job.progress_message || '수집 작업 실패');
+          }
+        } catch (err) {
+          clearInterval(timer);
+          if (onError) onError(err.message || String(err));
+        }
+      }, 2000);
+      return timer;
+    }
+
+    function formatRelativeIsoTime(isoStr) {
+      if (!isoStr) return '기록 없음';
+      const dt = new Date(isoStr);
+      if (isNaN(dt.getTime())) return isoStr;
+      const diffSec = Math.max(0, Math.floor((Date.now() - dt.getTime()) / 1000));
+      if (diffSec < 60) return '방금 전';
+      if (diffSec < 3600) return `${Math.floor(diffSec / 60)}분 전`;
+      if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}시간 전`;
+      return `${Math.floor(diffSec / 86400)}일 전`;
+    }
+
+    async function refreshCollectorStatus() {
+      try {
+        const res = await fetch('/api/collector/status?limit=12');
+        if (!res.ok) return;
+        const data = await res.json();
+        const dot = document.getElementById('collector-pill-dot');
+        const txt = document.getElementById('collector-pill-text');
+        const btn = document.getElementById('btn-collector-status');
+
+        const activeJobs = data.active_jobs || [];
+        const latestRuns = Object.values(data.latest_runs || {});
+        latestRuns.sort((a, b) => String(b.finished_at || b.started_at).localeCompare(String(a.finished_at || a.started_at)));
+        const newestRun = latestRuns[0] || null;
+
+        if (dot && txt && btn) {
+          if (activeJobs.length > 0) {
+            const cur = activeJobs[0];
+            dot.className = 'inline-block w-2 h-2 rounded-full bg-sky-400 animate-ping';
+            const shortMsg = (cur.progress_message || COLLECTOR_JOB_LABELS[cur.job_type] || cur.job_type).slice(0, 26);
+            txt.textContent = `수집 중 · ${shortMsg}`;
+            btn.className = 'px-2.5 py-1.5 md:px-3.5 md:py-2 rounded-lg bg-sky-950/90 hover:bg-sky-900 border border-sky-400/60 text-xs md:text-sm font-semibold text-sky-100 transition flex items-center gap-1.5';
+          } else if (data.worker_alive) {
+            dot.className = 'inline-block w-2 h-2 rounded-full bg-emerald-400';
+            const freshLabel = newestRun ? formatRelativeIsoTime(newestRun.finished_at || newestRun.started_at) : '자동 대기';
+            txt.textContent = `수집기 정상 · ${freshLabel}`;
+            btn.className = 'px-2.5 py-1.5 md:px-3.5 md:py-2 rounded-lg bg-slate-800/95 hover:bg-slate-700 border border-emerald-500/40 text-xs md:text-sm font-semibold text-slate-100 transition flex items-center gap-1.5';
+          } else {
+            dot.className = 'inline-block w-2 h-2 rounded-full bg-amber-400';
+            txt.textContent = '수집기 오프라인';
+            btn.className = 'px-2.5 py-1.5 md:px-3.5 md:py-2 rounded-lg bg-amber-950/70 hover:bg-amber-900/70 border border-amber-500/50 text-xs md:text-sm font-semibold text-amber-200 transition flex items-center gap-1.5';
+          }
+        }
+
+        const modal = document.getElementById('collector-center-modal');
+        if (modal && !modal.classList.contains('hidden')) {
+          renderCollectorCenterModal(data);
+        }
+
+        if (collectorStatusTimer) clearTimeout(collectorStatusTimer);
+        collectorStatusTimer = setTimeout(refreshCollectorStatus, activeJobs.length > 0 ? 4000 : 25000);
+      } catch (e) {
+        // ignore transient errors
+      }
+    }
+
+    function openCollectorCenterModal() {
+      const modal = document.getElementById('collector-center-modal');
+      if (!modal) return;
+      modal.classList.remove('hidden');
+      refreshCollectorStatus();
+    }
+
+    function closeCollectorCenterModal() {
+      const modal = document.getElementById('collector-center-modal');
+      if (modal) modal.classList.add('hidden');
+    }
+
+    function renderCollectorCenterModal(data) {
+      const workerBox = document.getElementById('cc-worker-summary');
+      const schedBox = document.getElementById('cc-schedule-list');
+      const jobsBox = document.getElementById('cc-jobs-list');
+      const runsBox = document.getElementById('cc-runs-list');
+
+      const workers = data.workers || [];
+      const aliveWorker = workers.find(w => w.alive) || workers[0] || null;
+      if (workerBox) {
+        if (data.worker_alive && aliveWorker) {
+          workerBox.innerHTML = `
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <span class="w-2.5 h-2.5 rounded-full bg-emerald-400 inline-block"></span>
+                <span class="font-bold text-emerald-300">독립 수집기 워커 정상 동작 중</span>
+                <span class="text-[11px] text-slate-400">(${aliveWorker.worker_id})</span>
+              </div>
+              <span class="text-xs text-slate-300">상태: <strong class="text-white">${aliveWorker.status}</strong> · 대기/진행 잡 <strong>${data.active_job_count}건</strong></span>
+            </div>`;
+        } else {
+          workerBox.innerHTML = `
+            <div class="flex items-center gap-2 text-amber-300 text-xs font-semibold">
+              <span>⚠️ 수집기 워커 응답 없음 — 터미널에서 <code>./scripts/keepalive_collector.sh</code>를 실행해주세요.</span>
+            </div>`;
+        }
+      }
+
+      if (schedBox) {
+        const schedules = (aliveWorker && aliveWorker.meta && aliveWorker.meta.schedules) || {};
+        const keys = Object.keys(schedules);
+        if (keys.length === 0) {
+          schedBox.innerHTML = '<div class="text-xs text-slate-400">워커 기동 후 자동 스케줄 정보가 표시됩니다.</div>';
+        } else {
+          schedBox.innerHTML = keys.map(k => `
+            <div class="flex items-center justify-between text-xs bg-slate-950/70 border border-slate-800 rounded-lg px-3 py-2">
+              <span class="text-slate-200 font-medium">${COLLECTOR_SCHED_LABELS[k] || k}</span>
+              <span class="text-slate-400 font-mono text-[11px]">다음: ${(schedules[k] || '-').slice(0, 16)}</span>
+            </div>`).join('');
+        }
+      }
+
+      if (jobsBox) {
+        const jobs = (data.recent_jobs || []).slice(0, 8);
+        if (jobs.length === 0) {
+          jobsBox.innerHTML = '<div class="text-xs text-slate-500">아직 트리거된 수집 작업이 없습니다.</div>';
+        } else {
+          const badgeMap = {
+            PENDING: 'bg-amber-500/20 text-amber-200 border-amber-500/40',
+            RUNNING: 'bg-sky-500/20 text-sky-200 border-sky-500/40',
+            DONE: 'bg-emerald-500/20 text-emerald-200 border-emerald-500/40',
+            FAILED: 'bg-rose-500/20 text-rose-200 border-rose-500/40',
+          };
+          jobsBox.innerHTML = jobs.map(j => `
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 text-xs bg-slate-950/70 border border-slate-800 rounded-lg px-3 py-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="px-1.5 py-0.5 rounded border text-[10px] font-bold ${badgeMap[j.status] || 'bg-slate-800 text-slate-300'}">${j.status}</span>
+                <span class="font-semibold text-slate-100 truncate">#${j.id} ${COLLECTOR_JOB_LABELS[j.job_type] || j.job_type}</span>
+              </div>
+              <div class="text-[11px] text-slate-400 truncate">${j.progress_message || j.error_message || '-'} · ${formatRelativeIsoTime(j.updated_at || j.created_at)}</div>
+            </div>`).join('');
+        }
+      }
+
+      if (runsBox) {
+        const runs = (data.recent_runs || []).slice(0, 6);
+        if (runs.length === 0) {
+          runsBox.innerHTML = '<div class="text-xs text-slate-500">아직 완료된 수집 실행 이력이 없습니다.</div>';
+        } else {
+          runsBox.innerHTML = runs.map(r => `
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-xs bg-slate-950/70 border border-slate-800 rounded-lg px-3 py-2">
+              <span class="font-semibold text-slate-200">${COLLECTOR_JOB_LABELS[r.job_type] || r.job_type} <span class="text-[10px] text-slate-400">(${r.trigger_source})</span></span>
+              <span class="text-[11px] text-slate-300">${r.message || '-'} · <span class="text-slate-400">${formatRelativeIsoTime(r.finished_at || r.started_at)}</span></span>
+            </div>`).join('');
+        }
+      }
+    }
+
+    async function triggerFromCollectorCenter(jobType) {
+      try {
+        const res = await fetch('/api/collector/trigger', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ job_type: jobType, payload: {}, requested_by: 'web' }),
+        });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+          const j = data.job;
+          showToast(
+            data.created
+              ? `🔄 수집기 워커에 작업 요청 등록 완료: ${COLLECTOR_JOB_LABELS[jobType] || jobType} (Job #${j.id})`
+              : `⏳ 이미 동일한 수집 작업이 진행 중입니다 (Job #${j.id}).`
+          );
+          refreshCollectorStatus();
+          pollCollectorJob(j.id, {
+            onDone: (doneJob) => {
+              showToast(`✅ ${doneJob.progress_message || '데이터 최신화 완료!'}`);
+              refreshCollectorStatus();
+              if (typeof loadCuratedProperties === 'function') loadCuratedProperties();
+              if (typeof amState !== 'undefined' && amState.initialized && typeof loadAllMapProperties === 'function') loadAllMapProperties();
+            },
+            onError: (msg) => showToast(`❌ 수집 실패: ${msg}`, true),
+          });
+        } else {
+          showToast(`❌ 요청 실패: ${data.detail || '오류'}`, true);
+        }
+      } catch (e) {
+        showToast(`❌ 서버 통신 오류: ${e.message}`, true);
+      }
+    }
+
+    window.addEventListener('DOMContentLoaded', () => {
+      refreshCollectorStatus();
+    });
   </script>
+
+  <!-- 독립 수집기 현황 & 데이터 최신화 센터 모달 -->
+  <div id="collector-center-modal" class="hidden fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4" onclick="if(event.target===this) closeCollectorCenterModal()">
+    <div class="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-5 space-y-5">
+      <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+        <div>
+          <h3 class="text-base sm:text-lg font-extrabold text-white flex items-center gap-2">
+            <span>⚙️</span><span>데이터 수집기 현황 & 최신화 센터</span>
+          </h3>
+          <p class="text-xs text-slate-400 mt-0.5">수집은 독립 워커 프로세스가 백그라운드에서 전담하며, 웹 앱은 DB 데이터를 빠르게 조회합니다.</p>
+        </div>
+        <button type="button" onclick="closeCollectorCenterModal()" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm font-bold">✕</button>
+      </div>
+
+      <!-- 워커 생존 상태 -->
+      <div id="cc-worker-summary" class="rounded-xl bg-slate-950 border border-slate-800 p-3.5 text-sm">상태 불러오는 중...</div>
+
+      <!-- 원클릭 수동 트리거 -->
+      <div class="space-y-2">
+        <div class="text-xs font-bold text-slate-300 uppercase tracking-wide">원클릭 수동 데이터 최신화 (워커 트리거)</div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <button type="button" onclick="triggerFromCollectorCenter('residential_sync')"
+            class="text-left p-3 rounded-xl bg-teal-950/50 hover:bg-teal-900/60 border border-teal-500/40 transition">
+            <div class="text-xs font-extrabold text-teal-200">🏛️ 서울·경기 주거용 경매 수집</div>
+            <div class="text-[11px] text-slate-400 mt-0.5">아파트·주상복합·오피스텔·빌라 유찰 매물 최신화</div>
+          </button>
+          <button type="button" onclick="triggerFromCollectorCenter('status_sync')"
+            class="text-left p-3 rounded-xl bg-indigo-950/50 hover:bg-indigo-900/60 border border-indigo-500/40 transition">
+            <div class="text-xs font-extrabold text-indigo-200">⚖️ 낙찰·유찰·종료 상태 동기화</div>
+            <div class="text-[11px] text-slate-400 mt-0.5">대법원 당일 개찰·종료·차기 기일 최신 반영</div>
+          </button>
+          <button type="button" onclick="triggerFromCollectorCenter('country_house_sync')"
+            class="text-left p-3 rounded-xl bg-amber-950/50 hover:bg-amber-900/60 border border-amber-500/40 transition">
+            <div class="text-xs font-extrabold text-amber-200">🏡 서울·경기 전원주택 수집</div>
+            <div class="text-[11px] text-slate-400 mt-0.5">단독·전원주택 목록 갱신 및 상세/썸네일 보강</div>
+          </button>
+          <button type="button" onclick="triggerFromCollectorCenter('full_refresh')"
+            class="text-left p-3 rounded-xl bg-emerald-950/50 hover:bg-emerald-900/60 border border-emerald-500/40 transition">
+            <div class="text-xs font-extrabold text-emerald-200">✨ 전체 데이터 일괄 갱신</div>
+            <div class="text-[11px] text-slate-400 mt-0.5">주거용 수집 + 전체 재검증 + 상태동기화 + 안전풀 갱신</div>
+          </button>
+        </div>
+      </div>
+
+      <!-- 정기 스케줄 -->
+      <div class="space-y-2">
+        <div class="text-xs font-bold text-slate-300 uppercase tracking-wide">자동 스케줄링 현황</div>
+        <div id="cc-schedule-list" class="space-y-1.5"></div>
+      </div>
+
+      <!-- 최근 트리거 작업 큐 -->
+      <div class="space-y-2">
+        <div class="flex items-center justify-between">
+          <div class="text-xs font-bold text-slate-300 uppercase tracking-wide">최근 수집 작업 큐 (collector_jobs)</div>
+          <button type="button" onclick="refreshCollectorStatus()" class="text-[11px] text-sky-400 hover:underline">새로고침</button>
+        </div>
+        <div id="cc-jobs-list" class="space-y-1.5"></div>
+      </div>
+
+      <!-- 최근 실행 이력 -->
+      <div class="space-y-2">
+        <div class="text-xs font-bold text-slate-300 uppercase tracking-wide">최근 수집 실행 이력 (collector_runs)</div>
+        <div id="cc-runs-list" class="space-y-1.5"></div>
+      </div>
+    </div>
+  </div>
 </body>
 </html>

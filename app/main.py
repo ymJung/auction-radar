@@ -191,7 +191,7 @@ async def startup_event() -> None:
         scheduler.add_job(
             run_weekly_report_notify,
             CronTrigger(day_of_week="mon", hour=9, minute=5),
-            id="weekly_auction_report_notify",
+            id="weekly_auction_scrape_notify",
             replace_existing=True,
             kwargs={"trigger_source": "app_weekly_report"},
         )
@@ -210,7 +210,7 @@ async def startup_event() -> None:
 
 @app.get("/api/cron/status")
 async def get_cron_status() -> Dict[str, Any]:
-    job = scheduler.get_job("weekly_auction_report_notify")
+    job = scheduler.get_job("weekly_auction_scrape_notify")
     daily_job = scheduler.get_job("daily_large_apt_auction_alert")
     collector_health = get_collector_health()
     return {
