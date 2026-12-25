@@ -4456,6 +4456,7 @@
     const AuctionMapPopup = (() => {
       const overlays = new Map();
       const boundMaps = new WeakSet();
+      let lastPopupInteractAt = 0;
 
       function close(ns) {
         const prev = overlays.get(ns);
@@ -4475,6 +4476,7 @@
         boundMaps.add(map);
         if (window.kakao && kakao.maps && kakao.maps.event) {
           kakao.maps.event.addListener(map, 'click', function () {
+            if (Date.now() - lastPopupInteractAt < 250) return;
             close(ns);
           });
         }
@@ -4486,13 +4488,16 @@
         bindMapClickClose(ns, map);
         const o = opts || {};
         const accent = o.accentColor || '#14b8a6';
-        const zIndex = o.zIndex || 35;
+        const zIndex = Math.max(o.zIndex || 35, 100);
         const headerLeft = o.headerLeftHtml || '';
         const bodyHtml = o.bodyHtml || '';
         const actionsHtml = o.actionsHtml || '';
         const safeNs = chEscape(ns);
 
-        const html = `<div onclick="event.stopPropagation()" style="background:#0f172a;color:#f8fafc;border:1.5px solid ${accent};border-top:4px solid ${accent};border-radius:11px;padding:9px 11px;font-size:11px;box-shadow:0 10px 24px rgba(0,0,0,0.55);min-width:225px;max-width:280px;transform:translateY(-24px);">
+        const wrap = document.createElement('div');
+        wrap.className = 'auction-map-popup-card';
+        wrap.style.cssText = `background:#0f172a;color:#f8fafc;border:1.5px solid ${accent};border-top:4px solid ${accent};border-radius:11px;padding:9px 11px;font-size:11px;box-shadow:0 10px 24px rgba(0,0,0,0.55);min-width:225px;max-width:280px;transform:translateY(-24px);pointer-events:auto;position:relative;cursor:default;`;
+        wrap.innerHTML = `
           <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;">
             <div style="display:flex;align-items:center;gap:4px;min-width:0;flex:1;overflow:hidden;">
               ${headerLeft}
@@ -4502,13 +4507,22 @@
           </div>
           ${bodyHtml}
           ${actionsHtml ? `<div style="margin-top:7px;display:flex;gap:4px;">${actionsHtml}</div>` : ''}
-        </div>`;
+        `;
+
+        // Kakao Maps CustomOverlay가 mousedown/touchstart/click을 지도 드래그·닫기로 가로채지 못하도록 전파 차단
+        ['mousedown', 'touchstart', 'pointerdown', 'mouseup', 'touchend', 'click', 'dblclick'].forEach(evtName => {
+          wrap.addEventListener(evtName, function (e) {
+            lastPopupInteractAt = Date.now();
+            e.stopPropagation();
+          }, false);
+        });
 
         const ov = new kakao.maps.CustomOverlay({
           position: new kakao.maps.LatLng(lat, lng),
-          content: html,
+          content: wrap,
           yAnchor: 1,
           zIndex,
+          clickable: true,
         });
         ov.setMap(map);
         overlays.set(ns, ov);
