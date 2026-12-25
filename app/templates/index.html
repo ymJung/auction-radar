@@ -4161,7 +4161,7 @@
           zIndex: isSel ? 10 : 1,
         });
         kakao.maps.event.addListener(marker, 'click', function () {
-          selectCountryHouse(key, !chState.modalOpen);
+          selectCountryHouse(key, false, true);
         });
         newMarkers.push(marker);
       });
@@ -4622,15 +4622,18 @@
       });
     }
 
-    async function selectCountryHouse(key, scrollCard) {
+    async function selectCountryHouse(key, scrollCard, fromMarkerClick) {
       chState.selectedKey = key;
       const it = chState.items.find(x => chItemKey(x) === key);
       if (!it) return;
 
       renderChList();
-      if (scrollCard) {
+      if (scrollCard && !fromMarkerClick) {
+        const listBox = document.getElementById('ch-list-container');
         const el = document.getElementById('ch-card-' + key);
-        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        if (listBox && el) {
+          listBox.scrollTop = Math.max(0, el.offsetTop - listBox.offsetTop - 12);
+        }
       }
       renderChSelectedDetail(it);
       updateChModalChrome();
@@ -4638,7 +4641,9 @@
       if (chState.sdkReady && chState.map) {
         if (it.lat !== null && it.lng !== null) {
           const pos = new kakao.maps.LatLng(it.lat, it.lng);
-          chState.map.setLevel(4);
+          if (!fromMarkerClick) {
+            chState.map.setLevel(4);
+          }
           chState.map.panTo(pos);
           renderChMarkers();
           showChMapInfoOverlay(it, it.lat, it.lng);
@@ -5334,7 +5339,7 @@
           zIndex: isSel ? 20 : 2,
         });
         kakao.maps.event.addListener(marker, 'click', function () {
-          selectAllMapProperty(key, true, false);
+          selectAllMapProperty(key, false, false, true);
         });
         newMarkers.push(marker);
       });
@@ -5449,18 +5454,21 @@
       `;
     }
 
-    async function selectAllMapProperty(key, scrollCard, scrollMapOnMobile) {
+    async function selectAllMapProperty(key, scrollCard, scrollMapOnMobile, fromMarkerClick) {
       amState.selectedKey = key;
       const it = amState.allItems.find(x => amItemKey(x) === key);
       if (!it) return;
       renderAmList();
       renderAmSelectedCard(it);
 
-      if (scrollCard) {
+      if (scrollCard && !fromMarkerClick) {
+        const listBox = document.getElementById('am-list-container');
         const el = document.getElementById('am-card-' + key);
-        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        if (listBox && el) {
+          listBox.scrollTop = Math.max(0, el.offsetTop - listBox.offsetTop - 12);
+        }
       }
-      if (scrollMapOnMobile && window.innerWidth < 1024) {
+      if (scrollMapOnMobile && !fromMarkerClick && window.innerWidth < 1024) {
         const col = document.getElementById('am-map-column');
         if (col) col.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
@@ -5477,7 +5485,9 @@
           }
         }
         if (it.lat !== null && it.lng !== null) {
-          amState.map.setLevel(5);
+          if (!fromMarkerClick) {
+            amState.map.setLevel(5);
+          }
           amState.map.panTo(new kakao.maps.LatLng(it.lat, it.lng));
           renderAmMarkers();
           showAmInfoOverlay(it);
