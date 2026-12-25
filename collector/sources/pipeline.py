@@ -805,6 +805,7 @@ def build_property_from_raw_dict(
         asil_text=asil_data.asil_case_summary,
         fallback_households=int(raw.get("household_count") or 0),
         enable_network=enable_network_verification,
+        total_floors=int(raw.get("total_floors") or 0),
     )
     bdsplanet_data = BdsPlanetScraper.compute_building_age(
         approval_date=raw["approval_date"],

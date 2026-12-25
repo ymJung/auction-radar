@@ -103,6 +103,7 @@ def collect_and_save_single_case(
                     asil_text=existing.asil.asil_case_summary,
                     fallback_households=existing.bdsplanet.household_count,
                     enable_network=False,
+                    total_floors=v_floors,
                 )
                 new_bds = BdsPlanetScraper.compute_building_age(
                     approval_date=v_app_date,
@@ -304,6 +305,7 @@ def reverify_and_sync_all_stored_properties(enable_network: bool = False) -> Lis
             asil_text=p.asil.asil_case_summary,
             fallback_households=p.bdsplanet.household_count,
             enable_network=enable_network,
+            total_floors=v_floors,
         )
         new_bds = BdsPlanetScraper.compute_building_age(
             approval_date=v_app_date,

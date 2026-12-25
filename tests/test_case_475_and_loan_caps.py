@@ -504,3 +504,68 @@ def test_8_newborn_9eok_and_policy_mortgage_6eok_strict_three_way_cap():
     assert smap_pm["policy_mortgage"]["max_financing"] == 0
     assert smap_pm["newborn_special"]["eligible"] is True
     assert smap_pm["newborn_special"]["max_financing"] > 0
+
+
+def test_9_household_count_blocks_non_complex_tokens_and_district_inflation(monkeypatch):
+    """2025타경2485(양재동 122-2 메르디안하우스 16세대) 등 소규모 단지가
+    비단지명 토큰('103동', '1동', '주건축물', 단순 지번/도로명주소) 또는 주변 신도시·재개발 지구 기사(11,009세대/16,445세대)로 인해
+    500세대+ 대단지로 오탐되지 않는지 검증합니다."""
+    Bds = collector_parsers.BdsPlanetScraper
+    Naver = collector_parsers.NaverLandScraper
+
+    # 1) 비단지명 토큰 필터링
+    for bad in ("1동", "103동", "제15동", "주건축물", "양재동", "구기동 (다세대(빌라))", "원동 (오피스텔)", "외 1필지"):
+        assert Bds.is_valid_complex_name(bad) is False, f"Should reject {bad!r}"
+    for good in ("메르디안하우스", "롯데캐슬 베네치아", "래미안원펜타스", "중계그린아파트", "힐스테이트운정"):
+        assert Bds.is_valid_complex_name(good) is True, f"Should accept {good!r}"
+
+    # 2) 주소에서 비단지명('103동', '주건축물')이 complex_name으로 새어나오지 않는지 확인
+    _, c1 = Naver.extract_core_address_and_complex("경기도 화성시 봉담읍 와우로 23-25 103동 2층 201호")
+    _, c2 = Naver.extract_core_address_and_complex("서울특별시 종로구 구기동 33-1 주건축물 1동 1층 101호")
+    _, c3 = Naver.extract_core_address_and_complex("서울특별시 서초구 양재동 122-2 메르디안하우스 6층 602호")
+    assert c1 == ""
+    assert c2 == ""
+    assert c3 == "메르디안하우스"
+
+    # 3) 신도시·지구·재개발 전체 세대수 오탐 차단 및 12,500세대 상한 적용
+    assert Bds.extract_household_count_from_text("동탄신도시 총 16,445세대 공급 예정") == 0
+    assert Bds.extract_household_count_from_text("양재동 일대 재개발 11,009세대 추진") == 0
+    assert Bds.extract_household_count_from_text("오산 세교지구 13,779세대 입주물량") == 0
+    # max() 대신 첫 유효값 채택
+    assert Bds.extract_household_count_from_text("메르디안하우스 아파트 16세대 · 인근 1,500세대 대단지") == 16
+
+    # 4) 네트워크 호출 시 단지명 없는 주소('양재동 122-2', '103동', '주건축물')는 외부 검색 자체를 차단해 0 반환
+    called = []
+
+    class DummyResp:
+        status_code = 200
+        text = "<html><body>강남구 다른동 엉뚱한단지 관심단지 아파트 829세대</body></html>"
+
+    class DummyClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, params=None):
+            called.append((url, params))
+            return DummyResp()
+
+    monkeypatch.setattr(collector_parsers.httpx, "Client", DummyClient)
+    assert Bds.verify_household_count("서울특별시 서초구 양재동 122-2", enable_network=True) == 0
+    assert Bds.verify_household_count("경기도 화성시 봉담읍 와우로 23-25 103동 2층 201호", enable_network=True) == 0
+    assert Bds.verify_household_count("서울특별시 종로구 구기동 33-1 주건축물 1동 1층 101호", enable_network=True) == 0
+    assert called == []
+
+    # 5) 유효 단지명이더라도 응답 텍스트에 대상 지역(동/시군구) 및 단지명이 일치하지 않으면 채택 거부
+    assert Bds.verify_household_count(
+        "서울특별시 서초구 양재동 122-2 메르디안하우스 6층 602호",
+        complex_name="메르디안하우스",
+        enable_network=True,
+    ) == 0
+    assert len(called) > 0
+

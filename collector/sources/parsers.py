@@ -1037,35 +1037,101 @@ class BdsPlanetScraper:
         "신사동 593-21": 18,
     }
 
-    @staticmethod
-    def extract_household_count_from_text(text: str) -> int:
+    # 단일 아파트 단지 최대 세대수 현실 상한 (올림픽파크포레온 12,032세대 기준 여유 포함)
+    MAX_SINGLE_COMPLEX_HOUSEHOLDS = 12_500
+
+    # 비단지명 토큰 필터 (동호수·구조물 명칭·행정동 단독 표기 등은 네이버부동산 검색어로 사용 금지)
+    _INVALID_COMPLEX_EXACT = frozenset({
+        "주건축물", "부속건축물", "집합건물", "공동주택", "아파트", "오피스텔",
+        "다세대", "다세대주택", "연립주택", "빌라", "단독주택", "주상복합",
+        "근린생활시설", "매각물건", "대상물건", "상가", "주택", "도시형생활주택",
+        "외1필지", "외 1필지", "외2필지", "외 2필지", "지하", "지상", "제1동", "제2동",
+    })
+
+    @classmethod
+    def is_valid_complex_name(cls, name: str) -> bool:
+        """
+        추출된 문자열이 실제 아파트/주상복합 '단지명'으로 검색 가능한지 검증합니다.
+        '103동', '1동', '주건축물', '양재동 (아파트)', '외 1필지' 같은 비단지명 토큰을 배제합니다.
+        """
+        if not name:
+            return False
+        s = str(name).strip()
+        while "(" in s and ")" in s:
+            nxt = re.sub(r"\([^()]*\)", "", s)
+            if nxt == s:
+                break
+            s = nxt
+        s = re.sub(r"[()]", "", s).strip()
+        s = re.sub(r"^외\s*\d+\s*필지\s*", "", s).strip()
+        s = re.sub(r"\s+", " ", s)
+        if len(s) < 2:
+            return False
+        if s in cls._INVALID_COMPLEX_EXACT or s.replace(" ", "") in cls._INVALID_COMPLEX_EXACT:
+            return False
+        # 숫자+동 / 영문+동 / 가~하+동 / 층·호 표기 배제 (예: '1동', '103동', '제15동', '가동', 'A동', '제8층 제801호')
+        if re.fullmatch(r"(?:제?\d{1,4}|[A-Za-z가-하])\s*동", s):
+            return False
+        if re.fullmatch(r"제?\d+\s*(?:층|호|번지|필지)(?:.*)", s):
+            return False
+        if re.fullmatch(r"[0-9\-]+", s):
+            return False
+        # 순수 행정구역명 단독 표기 배제 (예: '양재동', '청계동', '봉담읍', '남사읍', '금곡리')
+        if re.fullmatch(r"[가-힣]{1,6}(?:시|군|구|읍|면|동|리|가|로|길)", s):
+            return False
+        # 괄호 제거 전후로 비단지 안내문 포함 시 배제
+        if any(bad in s for bad in ("인근 참고", "인근 호가", "감정가기준", "일반주거", "주건축물", "부속건축물")):
+            return False
+        return True
+
+    @classmethod
+    def extract_household_count_from_text(cls, text: str) -> int:
         """
         텍스트(경매 스니펫, 네이버부동산 단지정보, 아실 요약 등)에서 단지 총 세대수를 추출합니다.
-        '전입세대', '1세대', '세대주/세대원' 등의 오탐을 배제하고 10~20,000 범위의 단지 세대수만 반환합니다.
+        '전입세대', '1세대', '세대주/세대원', '신도시/지구/재개발 전체 세대수' 등의 오탐을 배제하고
+        10~12,500 범위의 단일 단지 세대수만 반환합니다.
         """
         if not text:
             return 0
         cleaned = re.sub(r"전입\s*세대[^\d]{0,10}", " ", text)
+        district_bad_words = (
+            "지구", "신도시", "택지", "재개발", "재건축", "정비구역",
+            "일대", "권역", "공급", "입주물량", "미분양", "총합", "누적",
+        )
         # 패턴 1: '총 1,234세대', '총세대수 9510세대', '아파트 1,067세대', '단지 730세대'
         for m in re.finditer(
             r"(?:총\s*세대수|총\s*세대|총|관심단지\s*(?:아파트|주상복합|오피스텔)?|아파트|주상복합|단지)[^\d]{0,8}(\d{1,2},\d{3}|\d{2,5})\s*세대(?![주원])",
             cleaned,
         ):
-            val = int(m.group(1).replace(",", ""))
-            if 10 <= val <= 20000:
-                return val
-
-        # 패턴 2: 일반적인 '9,510세대' 또는 '546세대' (단, 앞에 '전입'/'임차'/'거주'/'소유자' 등이 없는 경우)
-        candidates: List[int] = []
-        for m in re.finditer(r"(\d{1,2},\d{3}|\d{2,5})\s*세대(?![주원])", cleaned):
-            start = max(0, m.start() - 10)
-            prefix = cleaned[start:m.start()]
-            if any(bad in prefix for bad in ("전입", "임차", "소유자", "채무자", "점유", "미납")):
+            ctx_prefix = cleaned[max(0, m.start() - 25):m.start()]
+            if any(bad in ctx_prefix for bad in district_bad_words):
                 continue
             val = int(m.group(1).replace(",", ""))
-            if 10 <= val <= 20000:
-                candidates.append(val)
-        return max(candidates) if candidates else 0
+            if 10 <= val <= cls.MAX_SINGLE_COMPLEX_HOUSEHOLDS:
+                return val
+
+        # 패턴 2: 일반적인 '9,510세대' 또는 '546세대' (앞에 전입/임차/지구·신도시 문구 배제, max() 대신 첫 유효값 채택)
+        for m in re.finditer(r"(\d{1,2},\d{3}|\d{2,5})\s*세대(?![주원])", cleaned):
+            start = max(0, m.start() - 20)
+            prefix = cleaned[start:m.start()]
+            if any(bad in prefix for bad in ("전입", "임차", "소유자", "채무자", "점유", "미납") + district_bad_words):
+                continue
+            val = int(m.group(1).replace(",", ""))
+            if 10 <= val <= cls.MAX_SINGLE_COMPLEX_HOUSEHOLDS:
+                return val
+        return 0
+
+    @staticmethod
+    def _extract_region_tokens(address: str) -> Tuple[str, str]:
+        """주소에서 시군구(예: 서초구, 화성시) 및 법정동/읍/면(예: 양재동, 봉담읍) 토큰 추출"""
+        addr = (address or "").strip()
+        m_gu = re.search(r"([가-힣]{1,5}(?:구|시|군))\b", addr)
+        m_dong = re.search(r"([가-힣0-9]{1,6}(?:동|읍|면|가))\s+[0-9\-]", addr)
+        if not m_dong:
+            m_dong = re.search(r"\s([가-힣]{1,5}(?:동|읍|면))\b", addr)
+        sigungu = m_gu.group(1) if m_gu else ""
+        dong = m_dong.group(1) if m_dong else ""
+        return sigungu, dong
 
     @classmethod
     def verify_household_count(
@@ -1076,12 +1142,24 @@ class BdsPlanetScraper:
         asil_text: str = "",
         fallback_households: int = 0,
         enable_network: bool = True,
+        force_reverify: bool = False,
+        total_floors: int = 0,
     ) -> int:
         """
         소재지·단지명·스니펫·네이버부동산 검색을 교차 검증하여 아파트 단지의 총 세대수를 반환합니다.
+        - 비단지명 토큰('103동', '1동', '주건축물', 단순 지번/도로명주소 등)으로 엉뚱한 대단지/지구 세대수를
+          긁어오는 오탐을 원천 차단합니다.
+        - 네이버부동산 응답에 대상 물건의 시군구 또는 법정동이 실제 매칭될 때만 세대수를 채택합니다.
         """
         addr_norm = (address or "").strip()
         comp_norm = (complex_name or "").strip()
+        while "(" in comp_norm and ")" in comp_norm:
+            nxt = re.sub(r"\([^()]*\)", "", comp_norm)
+            if nxt == comp_norm:
+                break
+            comp_norm = nxt
+        comp_norm = re.sub(r"[()]", "", comp_norm).strip()
+        comp_norm = re.sub(r"^외\s*\d+\s*필지\s*", "", comp_norm).strip()
         combined_name = f"{addr_norm} {comp_norm}"
         combined_compact = re.sub(r"\s+", "", combined_name)
 
@@ -1097,51 +1175,106 @@ class BdsPlanetScraper:
             if extracted > 0:
                 return extracted
 
-        if fallback_households and fallback_households > 0:
+        if not force_reverify and fallback_households and 0 < int(fallback_households) <= cls.MAX_SINGLE_COMPLEX_HOUSEHOLDS:
             return int(fallback_households)
 
-        # 3) 네이버부동산 단지검색 / 네이버 통합검색 실시간 세대수 추출
+        # 3) 네이버부동산 단지검색 / 앵커 검증된 네이버 검색 (유효한 실제 단지명이 확보된 경우에만 실행!)
         if enable_network and len(addr_norm) >= 5:
             core_addr, extracted_comp = NaverLandScraper.extract_core_address_and_complex(addr_norm)
-            query_comp = comp_norm if (comp_norm and len(comp_norm) >= 3) else extracted_comp
-            if query_comp and len(query_comp) >= 3 and settings.NAVER_LAND_MOBILE_BASE_URL:
+            query_comp = ""
+            if cls.is_valid_complex_name(comp_norm):
+                query_comp = comp_norm
+            elif cls.is_valid_complex_name(extracted_comp):
+                query_comp = extracted_comp
+
+            # 실제 단지명이 없는 도로명/지번 단독 주소('양재동 122-2', '대원로29번길 20', '주건축물' 등)는
+            # 주변 지구/신도시 세대수 오탐을 유발하므로 네트워크 세대수 추정을 중단
+            if not query_comp:
+                return 0 if force_reverify else int(fallback_households or 0)
+
+            sigungu, dong_name = cls._extract_region_tokens(addr_norm)
+            region_tokens = [t for t in (dong_name, sigungu) if t]
+            comp_compact = re.sub(r"\s+", "", query_comp)
+            # 단지명 핵심 식별어 (예: '메르디안하우스', '롯데캐슬', '래미안원펜타스')
+            comp_core = re.sub(r"(?:아파트|주상복합|오피스텔|단지)$", "", comp_compact)
+            if len(comp_core) < 2:
+                comp_core = comp_compact
+
+            def _passes_floor_sanity(hh: int) -> bool:
+                if hh <= 0 or hh > cls.MAX_SINGLE_COMPLEX_HOUSEHOLDS:
+                    return False
+                # 5층 이하 소규모 건물이 주공/시범/대단지 표기 없이 500세대+로 추출되면 오탐 차단
+                if (
+                    total_floors
+                    and 0 < total_floors <= 5
+                    and hh >= 500
+                    and not any(k in combined_name for k in ("주공", "시범", "신시가지", "단지"))
+                ):
+                    return False
+                return True
+
+            if settings.NAVER_LAND_MOBILE_BASE_URL:
+                search_queries = []
+                if dong_name and dong_name not in query_comp:
+                    search_queries.append(f"{dong_name} {query_comp}")
+                elif sigungu and sigungu not in query_comp:
+                    search_queries.append(f"{sigungu} {query_comp}")
+                search_queries.append(query_comp)
+
                 try:
                     with httpx.Client(headers=DEFAULT_HEADERS, timeout=4.0, follow_redirects=True) as client:
-                        resp = client.get(f"{settings.NAVER_LAND_MOBILE_BASE_URL}/search/result/{query_comp}")
-                        if resp.status_code == 200 and "검색결과가 없습니다" not in resp.text:
+                        for q_str in search_queries:
+                            resp = client.get(f"{settings.NAVER_LAND_MOBILE_BASE_URL}/search/result/{q_str}")
+                            if resp.status_code != 200 or "검색결과가 없습니다" in resp.text:
+                                continue
                             soup = BeautifulSoup(resp.text, "lxml")
                             txt = soup.get_text(" ", strip=True)
+                            txt_compact = re.sub(r"\s+", "", txt)
+                            # 지역(동 또는 시군구) 및 단지명 핵심어 교차 일치 확인
+                            region_ok = (not region_tokens) or any(rt in txt for rt in region_tokens)
+                            comp_ok = comp_core in txt_compact
+                            if not (region_ok and comp_ok):
+                                continue
                             m_land = re.search(
                                 r"관심단지\s*(?:아파트|주상복합)\s*([0-9,]+)\s*세대",
                                 txt,
                             )
                             if m_land:
                                 val = int(m_land.group(1).replace(",", ""))
-                                if 10 <= val <= 20000:
+                                if _passes_floor_sanity(val):
                                     return val
                             extracted = cls.extract_household_count_from_text(txt)
-                            if extracted > 0:
+                            if _passes_floor_sanity(extracted):
                                 return extracted
                 except Exception:
                     pass
 
-            if core_addr and settings.NAVER_SEARCH_BASE_URL:
+            if settings.NAVER_SEARCH_BASE_URL:
                 try:
+                    region_hint = dong_name or sigungu
+                    q_naver = f"{region_hint} {query_comp} 아파트 세대수".strip()
                     with httpx.Client(headers=DEFAULT_HEADERS, timeout=4.0, follow_redirects=True) as client:
                         resp = client.get(
                             settings.NAVER_SEARCH_BASE_URL,
-                            params={"query": f"{core_addr} 아파트 세대수"},
+                            params={"query": q_naver},
                         )
                         if resp.status_code == 200:
                             soup = BeautifulSoup(resp.text, "lxml")
                             txt = soup.get_text(" ", strip=True)
-                            extracted = cls.extract_household_count_from_text(txt)
-                            if extracted > 0:
-                                return extracted
+                            # 전체 페이지 무차별 스캔 금지: 반드시 단지명(comp_core)이 등장한 근접 구간(±120자)에서만 추출
+                            anchored_windows: List[str] = []
+                            for m_c in re.finditer(re.escape(comp_core), re.sub(r"\s+", " ", txt)):
+                                win = txt[max(0, m_c.start() - 40) : min(len(txt), m_c.end() + 140)]
+                                if (not region_tokens) or any(rt in win for rt in region_tokens) or (comp_core in win):
+                                    anchored_windows.append(win)
+                            if anchored_windows:
+                                extracted = cls.extract_household_count_from_text(" | ".join(anchored_windows))
+                                if _passes_floor_sanity(extracted):
+                                    return extracted
                 except Exception:
                     pass
 
-        return int(fallback_households or 0)
+        return 0 if force_reverify else int(fallback_households or 0)
 
     @staticmethod
     def extract_total_floors_from_text(text: str) -> int:
@@ -1390,12 +1523,16 @@ class NaverLandScraper:
         core = re.sub(r"\s*\d+호.*$", "", core).strip()
 
         bldg_match = re.search(
-            r"(?:동|로|길|읍|면)\s+[0-9\-]+(?:번지)?\s+([가-힣A-Za-z0-9\s]{2,20}?)(?:\s+\d+동|\s+\d+층|\s+\d+호|\s+아파트|\s+오피스텔|\s+빌라|$)",
+            r"(?:동|로|길|읍|면|리)\s+[0-9\-]+(?:번지)?(?:\s+외\s*\d+\s*필지)?\s+([가-힣A-Za-z0-9\s\-]{2,26}?)(?:\s+제?\d+동|\s+제?\d+층|\s+제?\d+호|\s+에이동|\s+비동|\s+아파트|\s+오피스텔|\s+빌라|$)",
             cleaned,
         )
         extracted_complex = bldg_match.group(1).strip() if bldg_match else ""
+        if extracted_complex and not BdsPlanetScraper.is_valid_complex_name(extracted_complex):
+            extracted_complex = ""
         if not extracted_complex and complex_name:
-            extracted_complex = re.sub(r"\([^)]*\)", "", complex_name).strip()
+            cand = re.sub(r"\([^)]*\)", "", complex_name).strip()
+            if BdsPlanetScraper.is_valid_complex_name(cand):
+                extracted_complex = cand
         return core, extracted_complex
 
     @classmethod
