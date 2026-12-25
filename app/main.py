@@ -1910,7 +1910,7 @@ async def get_curated_good_properties() -> Dict[str, Any]:
     return {
         "ok": True,
         "counts": counts,
-        "sync_state": _live_auction_sync_state,
+        "sync_state": get_residential_sync_state(),
         "items": items,
     }
 
