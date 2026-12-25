@@ -4369,6 +4369,7 @@
           chState.map.relayout();
           if (it && it.lat !== null && it.lng !== null) {
             chState.map.panTo(new kakao.maps.LatLng(it.lat, it.lng));
+            showChMapInfoOverlay(it, it.lat, it.lng);
           }
         }
       };
@@ -4529,30 +4530,95 @@
         return ov;
       }
 
+      function renderBadge(b) {
+        return `<span style="background:${b.bg};color:${b.color};border:1px solid ${b.border};border-radius:999px;padding:1px 6px;font-size:10px;font-weight:800;white-space:nowrap;">${chEscape(b.text)}</span>`;
+      }
+
+      function renderAction(act) {
+        const flexStyle = act.primary ? 'flex:1;' : '';
+        const borderStyle = act.border ? `border:1px solid ${act.border};` : 'border:none;';
+        if (act.href) {
+          return `<a href="${chEscape(act.href)}" target="_blank" rel="noopener noreferrer" style="${flexStyle}display:inline-flex;align-items:center;justify-content:center;background:${act.bg};color:${act.color};${borderStyle}border-radius:6px;padding:4px 6px;font-size:10px;font-weight:700;text-decoration:none;white-space:nowrap;">${chEscape(act.label)}</a>`;
+        }
+        return `<button type="button" onclick="${act.onclick}" style="${flexStyle}background:${act.bg};color:${act.color};${borderStyle}border-radius:6px;padding:4px 7px;font-size:10px;font-weight:${act.primary ? '800' : '700'};cursor:pointer;white-space:nowrap;">${chEscape(act.label)}</button>`;
+      }
+
+      /**
+       * 모든 지도(전원주택 · 전체 지도 · 추천·유망 매물 · 500세대+ 대단지)가 동일한 디자인과 클릭 동작을 공유하는
+       * 공통 매물 요약 다이얼로그 렌더러
+       */
+      function openCard(ns, map, lat, lng, spec) {
+        const s = spec || {};
+        const badgesHtml = (s.badges || []).map(renderBadge).join('');
+        const headerTextHtml = s.headerText
+          ? `<span style="font-weight:800;color:${s.headerColor || s.accentColor || '#f8fafc'};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${chEscape(s.headerText)}</span>`
+          : '';
+        const headerSubHtml = s.headerSub
+          ? `<span style="color:#94a3b8;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${chEscape(s.headerSub)}</span>`
+          : '';
+        const bodyParts = [];
+        if (s.title) {
+          bodyParts.push(`<div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:2px;" title="${chEscape(s.title)}">${chEscape(s.title)}</div>`);
+        }
+        if (s.meta) {
+          bodyParts.push(`<div style="color:#94a3b8;font-size:10px;margin-bottom:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${chEscape(s.meta)}">${chEscape(s.meta)}</div>`);
+        }
+        if (s.priceMain) {
+          const priceSub = s.priceSub ? ` <span style="color:#cbd5e1;font-weight:500;">${chEscape(s.priceSub)}</span>` : '';
+          bodyParts.push(`<div style="color:#fcd34d;font-weight:800;">${chEscape(s.priceMain)}${priceSub}</div>`);
+        }
+        if (s.subHighlight) {
+          bodyParts.push(`<div style="color:${s.subHighlightColor || '#34d399'};font-size:10px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${chEscape(s.subHighlight)}</div>`);
+        }
+        const actionsHtml = (s.actions || []).map(renderAction).join('');
+        return open(ns, map, lat, lng, {
+          accentColor: s.accentColor || '#14b8a6',
+          zIndex: s.zIndex || 100,
+          headerLeftHtml: `${badgesHtml}${headerTextHtml}${headerSubHtml}`,
+          bodyHtml: bodyParts.join(''),
+          actionsHtml,
+        });
+      }
+
       document.addEventListener('keydown', function (e) {
         if (e.key === 'Escape') closeAll();
       });
 
-      return { open, close, closeAll, bindMapClickClose };
+      return { open, openCard, close, closeAll, bindMapClickClose };
     })();
 
     function showChMapInfoOverlay(it, lat, lng) {
       if (!chState.sdkReady || !chState.map) return;
       const ageMeta = chAgeBadgeMeta(it.building_age_years);
       const key = chItemKey(it);
-      chState.activeOverlay = AuctionMapPopup.open('country-house', chState.map, lat, lng, {
+      const kakaoMapUrl = (lat && lng)
+        ? `https://map.kakao.com/link/map/${encodeURIComponent((it.case_no || '') + ' ' + (it.sigungu || ''))},${lat},${lng}`
+        : buildKakaoMapUrl(it.jibun_address);
+      const badges = [
+        { text: `🏡 ${it.house_category || '전원주택'}`, bg: 'rgba(245,158,11,0.22)', color: '#fde68a', border: 'rgba(245,158,11,0.55)' },
+      ];
+      if (it.built_year) {
+        badges.push({ text: `${it.built_year}년·${ageMeta.label}`, bg: 'rgba(30,41,59,0.9)', color: '#e2e8f0', border: 'rgba(148,163,184,0.4)' });
+      }
+      if (it.is_share_auction) {
+        badges.push({ text: '⚠️ 지분', bg: 'rgba(225,29,72,0.25)', color: '#fecdd3', border: 'rgba(244,63,94,0.55)' });
+      }
+      chState.activeOverlay = AuctionMapPopup.openCard('country-house', chState.map, lat, lng, {
         accentColor: '#f59e0b',
-        zIndex: 25,
-        headerLeftHtml: `<span style="font-weight:800;color:#fcd34d;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${chEscape(it.house_category)} · ${chFmtMoney(it.min_bid_price)} (${it.min_bid_ratio_pct}%)</span>`,
-        bodyHtml: `
-          <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${chEscape(it.jibun_address)}">${chEscape(it.jibun_address)}</div>
-          <div style="color:#cbd5e1;font-size:10px;margin-top:2px;">${it.built_year ? `${it.built_year}년(${ageMeta.label})` : '연식미확인'} · 건물 ${it.building_pyeong}평 / 토지 ${it.land_pyeong}평</div>
-        `,
-        actionsHtml: `
-          <button type="button" onclick="openChItemViewer('${chEscape(key)}', 'roadview')" style="flex:1;background:#d97706;color:#fff;border:none;border-radius:6px;padding:4px 7px;font-size:10px;font-weight:700;cursor:pointer;">🚶 로드뷰</button>
-          <button type="button" onclick="openChItemViewer('${chEscape(key)}', 'detail')" style="background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 7px;font-size:10px;font-weight:600;cursor:pointer;">상세</button>
-          <button type="button" onclick="openCountryHouseAiModal('${chEscape(key)}')" style="background:#4338ca;color:#e0e7ff;border:none;border-radius:6px;padding:4px 7px;font-size:10px;font-weight:700;cursor:pointer;">🤖 AI</button>
-        `,
+        zIndex: 110,
+        badges,
+        title: it.jibun_address,
+        meta: `${it.case_no} · 건물 ${it.building_pyeong}평 / 토지 ${it.land_pyeong}평 · 유찰 ${it.failed_count || 0}회`,
+        priceMain: `최저 ${chFmtMoney(it.min_bid_price)}`,
+        priceSub: `(감정가 ${it.min_bid_ratio_pct}% · ${it.auction_date || '-'})`,
+        subHighlight: it.appraisal_price > 0 ? `감정가 ${chFmtMoney(it.appraisal_price)}` : '',
+        subHighlightColor: '#94a3b8',
+        actions: [
+          { label: '🚶 로드뷰', onclick: `openChItemViewer('${chEscape(key)}', 'roadview')`, bg: '#d97706', color: '#fff', primary: true },
+          { label: '상세', onclick: `openChItemViewer('${chEscape(key)}', 'detail')`, bg: '#1e293b', color: '#e2e8f0', border: '#334155' },
+          { label: '🤖 AI', onclick: `openCountryHouseAiModal('${chEscape(key)}')`, bg: '#4338ca', color: '#e0e7ff' },
+          { label: '맵 ↗', href: kakaoMapUrl, bg: '#854d0e', color: '#fef08a', border: '#ca8a04' },
+        ],
       });
     }
 
@@ -5300,23 +5366,22 @@
     function showAmInfoOverlay(it) {
       if (!amState.sdkReady || !amState.map || it.lat === null || it.lng === null) return;
       const st = amTypeStyle(it.type_group);
-      amState.activeOverlay = AuctionMapPopup.open('all-map', amState.map, it.lat, it.lng, {
+      amState.activeOverlay = AuctionMapPopup.openCard('all-map', amState.map, it.lat, it.lng, {
         accentColor: st.color,
-        zIndex: 30,
-        headerLeftHtml: `
-          <span style="font-weight:800;color:${st.color};white-space:nowrap;">${chEscape(it.property_type)}</span>
-          <span style="color:#94a3b8;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${chEscape(it.case_no)}</span>
-        `,
-        bodyHtml: `
-          <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:3px;" title="${chEscape(it.address)}">${chEscape(it.address)}</div>
-          <div style="color:#fcd34d;font-weight:800;">최저 ${chFmtMoney(it.min_bid_price)} <span style="color:#cbd5e1;font-weight:500;">(${it.min_bid_ratio_pct}% · ${it.pyeong}평)</span></div>
-          ${it.optimal_bid > 0 ? `<div style="color:#34d399;font-size:10px;margin-top:2px;">🎯 적정 추천가 ${chFmtMoney(it.optimal_bid)}</div>` : ''}
-        `,
-        actionsHtml: `
-          <button type="button" onclick="selectCaseFromSummary('${chEscape(it.case_no)}', ${it.item_no})" style="flex:1;background:#4f46e5;color:#fff;border:none;border-radius:6px;padding:4px 7px;font-size:10px;font-weight:700;cursor:pointer;">🔎 정밀분석</button>
-          <button type="button" onclick="openPropertyAiModal('${chEscape(it.case_no)}')" style="background:#3730a3;color:#e0e7ff;border:none;border-radius:6px;padding:4px 7px;font-size:10px;font-weight:700;cursor:pointer;">🤖 AI</button>
-          <a href="${chEscape(it.kakao_map_url || buildKakaoMapUrl(it.address))}" target="_blank" rel="noopener noreferrer" style="background:#854d0e;color:#fef08a;border:1px solid #ca8a04;border-radius:6px;padding:4px 6px;font-size:10px;font-weight:700;text-decoration:none;">맵 ↗</a>
-        `,
+        zIndex: 110,
+        headerText: it.property_type,
+        headerColor: st.color,
+        headerSub: it.case_no,
+        title: it.address,
+        meta: `${it.pyeong}평 · 유찰 ${it.failed_count || 0}회 · ${it.auction_date || '-'}`,
+        priceMain: `최저 ${chFmtMoney(it.min_bid_price)}`,
+        priceSub: `(감정가 ${it.min_bid_ratio_pct}%)`,
+        subHighlight: it.optimal_bid > 0 ? `🎯 적정 추천가 ${chFmtMoney(it.optimal_bid)}` : '',
+        actions: [
+          { label: '🔎 정밀분석', onclick: `selectCaseFromSummary('${chEscape(it.case_no)}', ${it.item_no})`, bg: '#4f46e5', color: '#fff', primary: true },
+          { label: '🤖 AI', onclick: `openPropertyAiModal('${chEscape(it.case_no)}')`, bg: '#3730a3', color: '#e0e7ff' },
+          { label: '맵 ↗', href: it.kakao_map_url || buildKakaoMapUrl(it.address), bg: '#854d0e', color: '#fef08a', border: '#ca8a04' },
+        ],
       });
     }
 
@@ -5663,29 +5728,27 @@
     function showCuratedMapOverlay(it) {
       if (!curatedState.sdkReady || !curatedState.map || it.lat === null || it.lng === null) return;
       const st = amTypeStyle(it.type_group);
-      const gradeTag = it.grade === 'S'
-        ? `<span style="background:rgba(251,191,36,0.22);color:#fde68a;border:1px solid rgba(251,191,36,0.6);border-radius:999px;padding:1px 6px;font-size:10px;font-weight:800;white-space:nowrap;">🏆 S급</span>`
+      const gradeBadge = it.grade === 'S'
+        ? { text: '🏆 S급', bg: 'rgba(251,191,36,0.22)', color: '#fde68a', border: 'rgba(251,191,36,0.6)' }
         : (it.grade === 'A'
-          ? `<span style="background:rgba(16,185,129,0.22);color:#a7f3d0;border:1px solid rgba(16,185,129,0.5);border-radius:999px;padding:1px 6px;font-size:10px;font-weight:800;white-space:nowrap;">⭐ A급</span>`
-          : `<span style="background:rgba(148,163,184,0.2);color:#cbd5e1;border-radius:999px;padding:1px 6px;font-size:10px;font-weight:700;white-space:nowrap;">${chEscape(it.grade || '')}급</span>`);
-      curatedState.activeOverlay = AuctionMapPopup.open('curated', curatedState.map, it.lat, it.lng, {
+          ? { text: '⭐ A급', bg: 'rgba(16,185,129,0.22)', color: '#a7f3d0', border: 'rgba(16,185,129,0.5)' }
+          : { text: `${it.grade || ''}급`, bg: 'rgba(148,163,184,0.2)', color: '#cbd5e1', border: 'rgba(148,163,184,0.35)' });
+      curatedState.activeOverlay = AuctionMapPopup.openCard('curated', curatedState.map, it.lat, it.lng, {
         accentColor: st.color,
-        zIndex: 35,
-        headerLeftHtml: `
-          ${gradeTag}
-          <span style="font-weight:800;color:${st.color};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${chEscape(it.property_type)}</span>
-        `,
-        bodyHtml: `
-          <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:2px;" title="${chEscape(it.address)}">${chEscape(it.address)}</div>
-          <div style="color:#94a3b8;font-size:10px;margin-bottom:4px;">${chEscape(it.case_no)} · ${it.pyeong}평 · 유찰 ${it.failed_count}회 · ${chEscape(it.auction_date || '-')}</div>
-          <div style="color:#fcd34d;font-weight:800;">최저 ${chFmtMoney(it.min_bid_price)} <span style="color:#cbd5e1;font-weight:500;">(-${it.discount_pct}%)</span></div>
-          ${it.optimal_bid > 0 ? `<div style="color:#34d399;font-size:10px;margin-top:2px;">🎯 적정 추천가 ${chFmtMoney(it.optimal_bid)}</div>` : ''}
-        `,
-        actionsHtml: `
-          <button type="button" onclick="selectCaseFromSummary('${chEscape(it.case_no)}', ${it.item_no})" style="flex:1;background:#0d9488;color:#fff;border:none;border-radius:6px;padding:4px 7px;font-size:10px;font-weight:800;cursor:pointer;">🔎 정밀분석</button>
-          <button type="button" onclick="openPropertyAiModal('${chEscape(it.case_no)}')" style="background:#4338ca;color:#e0e7ff;border:none;border-radius:6px;padding:4px 7px;font-size:10px;font-weight:700;cursor:pointer;">🤖 AI</button>
-          <a href="${chEscape(it.kakao_map_url || buildKakaoMapUrl(it.address))}" target="_blank" rel="noopener noreferrer" style="background:#854d0e;color:#fef08a;border:1px solid #ca8a04;border-radius:6px;padding:4px 6px;font-size:10px;font-weight:700;text-decoration:none;">맵 ↗</a>
-        `,
+        zIndex: 110,
+        badges: [gradeBadge],
+        headerText: it.property_type,
+        headerColor: st.color,
+        title: it.address,
+        meta: `${it.case_no} · ${it.pyeong}평 · 유찰 ${it.failed_count}회 · ${it.auction_date || '-'}`,
+        priceMain: `최저 ${chFmtMoney(it.min_bid_price)}`,
+        priceSub: `(-${it.discount_pct}%)`,
+        subHighlight: it.optimal_bid > 0 ? `🎯 적정 추천가 ${chFmtMoney(it.optimal_bid)}` : '',
+        actions: [
+          { label: '🔎 정밀분석', onclick: `selectCaseFromSummary('${chEscape(it.case_no)}', ${it.item_no})`, bg: '#0d9488', color: '#fff', primary: true },
+          { label: '🤖 AI', onclick: `openPropertyAiModal('${chEscape(it.case_no)}')`, bg: '#4338ca', color: '#e0e7ff' },
+          { label: '맵 ↗', href: it.kakao_map_url || buildKakaoMapUrl(it.address), bg: '#854d0e', color: '#fef08a', border: '#ca8a04' },
+        ],
       });
     }
 
@@ -6512,25 +6575,31 @@
       if (!largeAptMapState.sdkReady || !largeAptMapState.map || it.lat === null || it.lng === null) return;
       const isMega = (it.household_count || 0) >= 1000;
       const accentColor = isMega ? '#22d3ee' : '#34d399';
-      const hhTag = `<span style="background:${isMega ? 'rgba(6,182,212,0.25)' : 'rgba(16,185,129,0.22)'};color:${isMega ? '#a5f3fc' : '#a7f3d0'};border:1px solid ${accentColor};border-radius:999px;padding:1px 6px;font-size:10px;font-weight:800;white-space:nowrap;">🏙 ${Number(it.household_count || 0).toLocaleString()}세대</span>`;
-      const cleanTag = it.is_clean
-        ? `<span style="background:rgba(16,185,129,0.22);color:#a7f3d0;border:1px solid rgba(16,185,129,0.5);border-radius:999px;padding:1px 5px;font-size:10px;font-weight:700;white-space:nowrap;">✅ 깨끗</span>`
-        : '';
-      AuctionMapPopup.open('largeApt', largeAptMapState.map, it.lat, it.lng, {
+      const badges = [
+        {
+          text: `🏙 ${Number(it.household_count || 0).toLocaleString()}세대`,
+          bg: isMega ? 'rgba(6,182,212,0.25)' : 'rgba(16,185,129,0.22)',
+          color: isMega ? '#a5f3fc' : '#a7f3d0',
+          border: accentColor,
+        },
+      ];
+      if (it.is_clean) {
+        badges.push({ text: '✅ 깨끗', bg: 'rgba(16,185,129,0.22)', color: '#a7f3d0', border: 'rgba(16,185,129,0.5)' });
+      }
+      AuctionMapPopup.openCard('largeApt', largeAptMapState.map, it.lat, it.lng, {
         accentColor,
-        zIndex: 35,
-        headerLeftHtml: `${hhTag}${cleanTag}`,
-        bodyHtml: `
-          <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:2px;" title="${chEscape(it.address)}">${chEscape(it.address)}</div>
-          <div style="color:#94a3b8;font-size:10px;margin-bottom:4px;">${chEscape(it.case_no)} · ${it.pyeong}평 · 유찰 ${it.failed_count}회 · ${chEscape(it.auction_date || '-')}</div>
-          <div style="color:#fcd34d;font-weight:800;">최저 ${chFmtMoney(it.min_bid_price)} <span style="color:#cbd5e1;font-weight:500;">(감정가 ${it.ratio_pct}%)</span></div>
-          ${it.optimal_bid > 0 ? `<div style="color:#34d399;font-size:10px;margin-top:2px;">🎯 적정 추천가 ${chFmtMoney(it.optimal_bid)}</div>` : ''}
-        `,
-        actionsHtml: `
-          <button type="button" onclick="selectCaseFromSummary('${chEscape(it.case_no)}', ${it.item_no})" style="flex:1;background:#0891b2;color:#fff;border:none;border-radius:6px;padding:4px 7px;font-size:10px;font-weight:800;cursor:pointer;">🔎 정밀분석</button>
-          <button type="button" onclick="openPropertyAiModal('${chEscape(it.case_no)}')" style="background:#4338ca;color:#e0e7ff;border:none;border-radius:6px;padding:4px 7px;font-size:10px;font-weight:700;cursor:pointer;">🤖 AI</button>
-          <a href="${chEscape(it.kakao_map_url || buildKakaoMapUrl(it.address))}" target="_blank" rel="noopener noreferrer" style="background:#854d0e;color:#fef08a;border:1px solid #ca8a04;border-radius:6px;padding:4px 6px;font-size:10px;font-weight:700;text-decoration:none;">맵 ↗</a>
-        `,
+        zIndex: 110,
+        badges,
+        title: it.address,
+        meta: `${it.case_no} · ${it.pyeong}평 · 유찰 ${it.failed_count}회 · ${it.auction_date || '-'}`,
+        priceMain: `최저 ${chFmtMoney(it.min_bid_price)}`,
+        priceSub: `(감정가 ${it.ratio_pct}%)`,
+        subHighlight: it.optimal_bid > 0 ? `🎯 적정 추천가 ${chFmtMoney(it.optimal_bid)}` : '',
+        actions: [
+          { label: '🔎 정밀분석', onclick: `selectCaseFromSummary('${chEscape(it.case_no)}', ${it.item_no})`, bg: '#0891b2', color: '#fff', primary: true },
+          { label: '🤖 AI', onclick: `openPropertyAiModal('${chEscape(it.case_no)}')`, bg: '#4338ca', color: '#e0e7ff' },
+          { label: '맵 ↗', href: it.kakao_map_url || buildKakaoMapUrl(it.address), bg: '#854d0e', color: '#fef08a', border: '#ca8a04' },
+        ],
       });
     }
 
