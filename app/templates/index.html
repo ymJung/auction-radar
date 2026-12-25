@@ -623,6 +623,59 @@
         </div>
       </div>
 
+      <!-- 🗺️ 500세대+ 대단지 아파트 실시간 연동 카카오맵 -->
+      <div id="large-apt-map-panel" class="rounded-2xl bg-slate-900 border border-cyan-500/35 p-3.5 md:p-4 space-y-2.5 shadow-xl">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <h3 class="text-xs sm:text-sm font-extrabold text-white flex items-center gap-1.5">
+              <span>🗺️</span><span>{{ stats.large_apt_min_households }}세대+ 대단지 아파트 지도</span>
+            </h3>
+            <span id="la-geo-badge" class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-cyan-500/20 text-cyan-200 border border-cyan-500/40">
+              좌표 확인 중...
+            </span>
+            <div class="hidden md:flex items-center gap-2.5 text-[11px] text-slate-300 pl-1">
+              <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-cyan-400"></span>1,000세대+ 초대단지</span>
+              <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-emerald-400"></span>500~999세대 대단지</span>
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button type="button" onclick="toggleLargeAptSkyview()" id="la-btn-skyview"
+              class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 transition">
+              🛰️ 스카이뷰
+            </button>
+            <button type="button" onclick="fitLargeAptMapBounds()"
+              class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 transition">
+              📍 전체보기
+            </button>
+            <button type="button" onclick="geocodeLargeAptFilteredItems(true)" id="la-btn-geocode"
+              class="px-2.5 py-1 rounded-lg bg-cyan-600/25 hover:bg-cyan-600/40 border border-cyan-500/40 text-[11px] font-bold text-cyan-200 transition">
+              🔄 지도 좌표 변환
+            </button>
+            <button type="button" onclick="toggleLargeAptMapCollapse()" id="la-btn-map-toggle"
+              class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-300 transition">
+              ▲ 지도 접기
+            </button>
+          </div>
+        </div>
+
+        <div id="la-map-status-bar" class="hidden rounded-lg bg-cyan-950/50 border border-cyan-500/35 px-3 py-1.5 text-[11px] text-cyan-200 flex items-center justify-between gap-2">
+          <span id="la-map-status-text"></span>
+          <span id="la-map-status-spinner" class="hidden animate-spin inline-block w-3 h-3 border-2 border-cyan-300 border-t-transparent rounded-full"></span>
+        </div>
+
+        <div id="large-apt-map-body" class="relative rounded-xl overflow-hidden border border-slate-700 bg-slate-950 h-[330px] sm:h-[410px]">
+          <div id="large-apt-kakao-map" class="w-full h-full"></div>
+          <div id="la-map-fallback" class="hidden absolute inset-0 flex flex-col items-center justify-center p-6 text-center bg-slate-950/95 text-slate-300 space-y-2">
+            <p class="text-sm font-bold text-amber-300">카카오맵 SDK를 불러오지 못했습니다</p>
+            <p id="la-map-fallback-msg" class="text-xs text-slate-400 max-w-md leading-relaxed"></p>
+          </div>
+          <div class="md:hidden absolute bottom-2 left-2 z-10 flex flex-wrap items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-950/85 border border-slate-700/80 text-[10px] text-slate-200 backdrop-blur-sm">
+            <span class="inline-flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-cyan-400"></span>1,000+</span>
+            <span class="inline-flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-emerald-400"></span>500~999</span>
+          </div>
+        </div>
+      </div>
+
       <!-- 500세대+ 대단지 아파트 가독성 카드 그리드 -->
       {% if large_apt_props %}
       <div id="large-apt-cards-grid" class="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -630,7 +683,10 @@
         {% set ratio_pct = ((p.min_bid_price / p.appraisal_price) * 100) | round | int if p.appraisal_price > 0 else 100 %}
         {% set is_clean = (not p.has_tenant) and (not p.has_rights_defect) %}
         {% set pyeong = (p.exclusive_area_m2 / 3.3058) | round(1) %}
+        {% set la_key = (p.court_code or '') ~ '_' ~ p.case_no ~ '_' ~ p.item_no %}
         <article
+          id="la-card-{{ la_key }}"
+          data-la-key="{{ la_key }}"
           class="large-apt-card group rounded-2xl bg-slate-900/95 hover:bg-slate-900 border {% if p.bdsplanet.household_count >= 1000 %}border-cyan-500/45 hover:border-cyan-400/80{% else %}border-slate-700/80 hover:border-cyan-500/60{% endif %} p-5 flex flex-col justify-between gap-4 shadow-lg transition"
           data-households="{{ p.bdsplanet.household_count }}"
           data-failed="{{ p.failed_count }}"
@@ -720,6 +776,10 @@
               {% endif %}
             </div>
             <div class="flex flex-wrap items-center gap-2">
+              <button type="button" onclick="focusLargeAptItemOnMap('{{ la_key }}')"
+                class="px-3 py-1.5 rounded-lg bg-cyan-950/70 hover:bg-cyan-600 border border-cyan-500/40 text-xs font-semibold text-cyan-200 hover:text-white transition">
+                📍 지도 보기
+              </button>
               {% if p.address %}
               <a href="{{ p.address | kakao_map_url }}" target="_blank" rel="noopener noreferrer"
                 class="px-3 py-1.5 rounded-lg bg-yellow-500/15 hover:bg-yellow-500/30 border border-yellow-500/40 text-xs font-semibold text-yellow-200 transition">
@@ -2464,6 +2524,9 @@
         if (navLargeApt) {
           navLargeApt.className = 'px-3 py-1.5 md:px-4 md:py-2 rounded-xl text-xs md:text-sm font-extrabold bg-cyan-600 text-white shadow-md shadow-cyan-600/30 transition flex items-center gap-1.5';
         }
+        if (typeof initLargeAptMapTab === 'function') {
+          initLargeAptMapTab();
+        }
         window.scrollTo({ top: 0, behavior: 'smooth' });
       } else if (viewMode === 'country-house') {
         if (countryHouseSec) countryHouseSec.classList.remove('hidden');
@@ -2518,6 +2581,9 @@
       const emptyBox = document.getElementById('large-apt-empty-filter');
       if (emptyBox) {
         emptyBox.classList.toggle('hidden', visibleCount > 0);
+      }
+      if (typeof syncLargeAptMapFilter === 'function') {
+        syncLargeAptMapFilter(subMode);
       }
     }
 
@@ -6352,6 +6418,402 @@
       } catch (e) {
         showToast(`❌ 서버 통신 오류: ${e.message}`, true);
       }
+    }
+
+    // =========================================================================
+    // 🏙 500세대+ 대단지 아파트 전용 카카오맵 연동 컨트롤러
+    // =========================================================================
+    const largeAptMapState = {
+      items: {{ large_apt_map_items | tojson }},
+      filterMode: 'all',
+      filteredItems: [],
+      initialized: false,
+      sdkReady: false,
+      map: null,
+      geocoder: null,
+      places: null,
+      clusterer: null,
+      markers: [],
+      selectedKey: null,
+      isSkyview: false,
+      mapCollapsed: false,
+      geocodingRunning: false,
+      didInitialFit: false,
+    };
+
+    function getFilteredLargeAptMapItems(subMode) {
+      const mode = subMode || largeAptMapState.filterMode || 'all';
+      return (largeAptMapState.items || []).filter(it => {
+        if (mode === '1000') return (it.household_count || 0) >= 1000;
+        if (mode === 'clean') return Boolean(it.is_clean);
+        if (mode === 'failed') return (it.failed_count || 0) >= 1;
+        if (mode === 'seoul') return Boolean(it.is_seoul);
+        return true;
+      });
+    }
+
+    function showLaMapStatus(msg, spinning) {
+      const bar = document.getElementById('la-map-status-bar');
+      const txt = document.getElementById('la-map-status-text');
+      const sp = document.getElementById('la-map-status-spinner');
+      if (!bar || !txt) return;
+      if (!msg) {
+        bar.classList.add('hidden');
+        return;
+      }
+      txt.textContent = msg;
+      bar.classList.remove('hidden');
+      if (sp) sp.classList.toggle('hidden', !spinning);
+    }
+
+    function updateLaGeoBadge(list) {
+      const el = document.getElementById('la-geo-badge');
+      if (!el) return;
+      const arr = list || largeAptMapState.filteredItems || [];
+      const mapped = arr.filter(x => x.lat !== null && x.lng !== null).length;
+      el.textContent = `지도 표시 ${mapped} / ${arr.length}건`;
+    }
+
+    function laBuildMarkerImage(households, isSelected) {
+      const isMega = (households || 0) >= 1000;
+      const color = isMega ? '#06b6d4' : '#10b981';
+      const shortLbl = isMega ? '1K' : '대';
+      const size = isSelected ? 36 : 28;
+      const stroke = isSelected ? '#ffffff' : '#0f172a';
+      const sw = isSelected ? 3 : 2;
+      const fontSize = isSelected ? 12 : 10;
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 36 36">
+        ${isSelected ? '<circle cx="18" cy="18" r="16.5" fill="none" stroke="#fde047" stroke-width="2.5"/>' : ''}
+        <circle cx="18" cy="18" r="13.5" fill="${color}" stroke="${stroke}" stroke-width="${sw}"/>
+        <text x="18" y="22" text-anchor="middle" fill="#ffffff" font-family="sans-serif" font-weight="800" font-size="${fontSize}">${shortLbl}</text>
+      </svg>`;
+      return new kakao.maps.MarkerImage(
+        'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(svg),
+        new kakao.maps.Size(size, size),
+        { offset: new kakao.maps.Point(size / 2, size / 2) }
+      );
+    }
+
+    function showLargeAptMapOverlay(it) {
+      if (!largeAptMapState.sdkReady || !largeAptMapState.map || it.lat === null || it.lng === null) return;
+      const isMega = (it.household_count || 0) >= 1000;
+      const accentColor = isMega ? '#22d3ee' : '#34d399';
+      const hhTag = `<span style="background:${isMega ? 'rgba(6,182,212,0.25)' : 'rgba(16,185,129,0.22)'};color:${isMega ? '#a5f3fc' : '#a7f3d0'};border:1px solid ${accentColor};border-radius:999px;padding:1px 6px;font-size:10px;font-weight:800;white-space:nowrap;">🏙 ${Number(it.household_count || 0).toLocaleString()}세대</span>`;
+      const cleanTag = it.is_clean
+        ? `<span style="background:rgba(16,185,129,0.22);color:#a7f3d0;border:1px solid rgba(16,185,129,0.5);border-radius:999px;padding:1px 5px;font-size:10px;font-weight:700;white-space:nowrap;">✅ 깨끗</span>`
+        : '';
+      AuctionMapPopup.open('largeApt', largeAptMapState.map, it.lat, it.lng, {
+        accentColor,
+        zIndex: 35,
+        headerLeftHtml: `${hhTag}${cleanTag}`,
+        bodyHtml: `
+          <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:2px;" title="${chEscape(it.address)}">${chEscape(it.address)}</div>
+          <div style="color:#94a3b8;font-size:10px;margin-bottom:4px;">${chEscape(it.case_no)} · ${it.pyeong}평 · 유찰 ${it.failed_count}회 · ${chEscape(it.auction_date || '-')}</div>
+          <div style="color:#fcd34d;font-weight:800;">최저 ${chFmtMoney(it.min_bid_price)} <span style="color:#cbd5e1;font-weight:500;">(감정가 ${it.ratio_pct}%)</span></div>
+          ${it.optimal_bid > 0 ? `<div style="color:#34d399;font-size:10px;margin-top:2px;">🎯 적정 추천가 ${chFmtMoney(it.optimal_bid)}</div>` : ''}
+        `,
+        actionsHtml: `
+          <button type="button" onclick="selectCaseFromSummary('${chEscape(it.case_no)}', ${it.item_no})" style="flex:1;background:#0891b2;color:#fff;border:none;border-radius:6px;padding:4px 7px;font-size:10px;font-weight:800;cursor:pointer;">🔎 정밀분석</button>
+          <button type="button" onclick="openPropertyAiModal('${chEscape(it.case_no)}')" style="background:#4338ca;color:#e0e7ff;border:none;border-radius:6px;padding:4px 7px;font-size:10px;font-weight:700;cursor:pointer;">🤖 AI</button>
+          <a href="${chEscape(it.kakao_map_url || buildKakaoMapUrl(it.address))}" target="_blank" rel="noopener noreferrer" style="background:#854d0e;color:#fef08a;border:1px solid #ca8a04;border-radius:6px;padding:4px 6px;font-size:10px;font-weight:700;text-decoration:none;">맵 ↗</a>
+        `,
+      });
+    }
+
+    function renderLargeAptMapMarkers(list, allowAutoFit) {
+      updateLaGeoBadge(list);
+      if (!largeAptMapState.sdkReady || !largeAptMapState.map) return;
+
+      if (largeAptMapState.clusterer) {
+        largeAptMapState.clusterer.clear();
+      } else {
+        largeAptMapState.markers.forEach(m => m.setMap(null));
+      }
+      largeAptMapState.markers = [];
+
+      const newMarkers = [];
+      (list || []).forEach(it => {
+        if (it.lat === null || it.lng === null) return;
+        const isSel = it.key === largeAptMapState.selectedKey;
+        const marker = new kakao.maps.Marker({
+          position: new kakao.maps.LatLng(it.lat, it.lng),
+          title: `[${Number(it.household_count || 0).toLocaleString()}세대] ${it.address} (${chFmtMoney(it.min_bid_price)})`,
+          image: laBuildMarkerImage(it.household_count, isSel),
+          zIndex: isSel ? 25 : ((it.household_count || 0) >= 1000 ? 8 : 3),
+        });
+        kakao.maps.event.addListener(marker, 'click', function () {
+          largeAptMapState.selectedKey = it.key;
+          renderLargeAptMapMarkers(largeAptMapState.filteredItems, false);
+          showLargeAptMapOverlay(it);
+          const cardEl = document.getElementById('la-card-' + it.key);
+          if (cardEl) {
+            cardEl.classList.add('ring-2', 'ring-cyan-400');
+            setTimeout(() => cardEl.classList.remove('ring-2', 'ring-cyan-400'), 2200);
+          }
+        });
+        newMarkers.push(marker);
+      });
+
+      largeAptMapState.markers = newMarkers;
+      if (largeAptMapState.clusterer) {
+        largeAptMapState.clusterer.addMarkers(newMarkers);
+      } else {
+        newMarkers.forEach(m => m.setMap(largeAptMapState.map));
+      }
+
+      if (allowAutoFit && newMarkers.length > 0) {
+        largeAptMapState.didInitialFit = true;
+        fitLargeAptMapBounds();
+      }
+    }
+
+    function fitLargeAptMapBounds() {
+      if (!largeAptMapState.sdkReady || !largeAptMapState.map || !largeAptMapState.markers.length) return;
+      const bounds = new kakao.maps.LatLngBounds();
+      largeAptMapState.markers.forEach(m => bounds.extend(m.getPosition()));
+      largeAptMapState.map.setBounds(bounds);
+    }
+
+    function toggleLargeAptSkyview() {
+      if (!largeAptMapState.sdkReady || !largeAptMapState.map) return;
+      largeAptMapState.isSkyview = !largeAptMapState.isSkyview;
+      largeAptMapState.map.setMapTypeId(
+        largeAptMapState.isSkyview ? kakao.maps.MapTypeId.HYBRID : kakao.maps.MapTypeId.ROADMAP
+      );
+      const btn = document.getElementById('la-btn-skyview');
+      if (btn) btn.className = largeAptMapState.isSkyview
+        ? 'px-2.5 py-1 rounded-lg bg-cyan-600 text-white border border-cyan-400 text-[11px] font-bold transition'
+        : 'px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 transition';
+    }
+
+    function toggleLargeAptMapCollapse() {
+      largeAptMapState.mapCollapsed = !largeAptMapState.mapCollapsed;
+      const body = document.getElementById('large-apt-map-body');
+      const btn = document.getElementById('la-btn-map-toggle');
+      if (body) body.classList.toggle('hidden', largeAptMapState.mapCollapsed);
+      if (btn) btn.textContent = largeAptMapState.mapCollapsed ? '▼ 지도 펼치기' : '▲ 지도 접기';
+      if (!largeAptMapState.mapCollapsed && largeAptMapState.map) {
+        setTimeout(() => largeAptMapState.map.relayout(), 80);
+      }
+    }
+
+    function geocodeSingleLargeAptItem(it) {
+      return new Promise(resolve => {
+        const geocoder = largeAptMapState.geocoder || (typeof curatedState !== 'undefined' && curatedState.geocoder) || (typeof amState !== 'undefined' && amState.geocoder);
+        const places = largeAptMapState.places || (typeof curatedState !== 'undefined' && curatedState.places) || (typeof amState !== 'undefined' && amState.places);
+        if (!geocoder) return resolve(null);
+        const candidates = [it.clean_address, it.address].filter(Boolean);
+        let idx = 0;
+        function tryAddr() {
+          if (idx >= candidates.length) {
+            if (places && candidates[0]) {
+              places.keywordSearch(candidates[0], function (result, status) {
+                if (status === kakao.maps.services.Status.OK && result && result.length > 0) {
+                  resolve({ lat: parseFloat(result[0].y), lng: parseFloat(result[0].x) });
+                } else {
+                  resolve(null);
+                }
+              });
+            } else {
+              resolve(null);
+            }
+            return;
+          }
+          const q = candidates[idx++];
+          geocoder.addressSearch(q, function (result, status) {
+            if (status === kakao.maps.services.Status.OK && result && result.length > 0) {
+              resolve({ lat: parseFloat(result[0].y), lng: parseFloat(result[0].x) });
+            } else {
+              tryAddr();
+            }
+          });
+        }
+        tryAddr();
+      });
+    }
+
+    async function geocodeLargeAptFilteredItems(isManualClick) {
+      if (!largeAptMapState.sdkReady || !largeAptMapState.geocoder || largeAptMapState.geocodingRunning) return;
+      const sourceList = largeAptMapState.filteredItems.length ? largeAptMapState.filteredItems : largeAptMapState.items;
+      const missingAll = sourceList.filter(x => x.lat === null || x.lng === null);
+      if (!missingAll.length) {
+        if (isManualClick) {
+          showLaMapStatus('현재 필터된 500세대+ 대단지 매물의 지도 좌표가 모두 확보되어 있습니다.', false);
+          fitLargeAptMapBounds();
+          setTimeout(() => showLaMapStatus('', false), 3000);
+        }
+        return;
+      }
+
+      const limit = isManualClick ? 180 : 60;
+      const targets = missingAll.slice(0, limit);
+      largeAptMapState.geocodingRunning = true;
+      let done = 0;
+      let found = 0;
+      let batch = [];
+      showLaMapStatus(`500세대+ 대단지 지도 좌표 변환 중... (0/${targets.length})`, true);
+
+      for (let i = 0; i < targets.length; i++) {
+        const it = targets[i];
+        const coords = await geocodeSingleLargeAptItem(it);
+        done++;
+        if (coords) {
+          it.lat = coords.lat;
+          it.lng = coords.lng;
+          found++;
+          batch.push({ court_code: it.court_code, case_no: it.case_no, item_no: it.item_no, lat: coords.lat, lng: coords.lng });
+        }
+        if (batch.length >= 10 || done === targets.length) {
+          if (typeof cacheAllMapGeocodeBatch === 'function') {
+            await cacheAllMapGeocodeBatch(batch);
+          }
+          batch = [];
+          renderLargeAptMapMarkers(largeAptMapState.filteredItems, false);
+          showLaMapStatus(`500세대+ 대단지 지도 좌표 변환 중... (${done}/${targets.length}, 성공 ${found}건)`, true);
+        }
+        await new Promise(r => setTimeout(r, 65));
+      }
+
+      largeAptMapState.geocodingRunning = false;
+      renderLargeAptMapMarkers(largeAptMapState.filteredItems, false);
+      if (found > 0 && !largeAptMapState.selectedKey) {
+        largeAptMapState.didInitialFit = true;
+        fitLargeAptMapBounds();
+      }
+      const rem = missingAll.length - targets.length;
+      showLaMapStatus(
+        `좌표 변환 완료: ${found}건 지도에 표시 및 DB 캐시 저장됨` + (rem > 0 ? ` (미변환 ${rem}건 — '지도 좌표 변환' 버튼으로 추가 표시)` : ''),
+        false
+      );
+      setTimeout(() => showLaMapStatus('', false), 4500);
+    }
+
+    async function focusLargeAptItemOnMap(key) {
+      const it = (largeAptMapState.items || []).find(x => x.key === key);
+      if (!it) return;
+      if (largeAptMapState.mapCollapsed) {
+        toggleLargeAptMapCollapse();
+      }
+      const panel = document.getElementById('large-apt-map-panel');
+      if (panel) panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+
+      if (!largeAptMapState.sdkReady || !largeAptMapState.map) {
+        initLargeAptKakaoMap();
+        return;
+      }
+
+      if (it.lat === null || it.lng === null) {
+        showLaMapStatus(`[${it.case_no}] 위치 좌표를 조회하고 있습니다...`, true);
+        const coords = await geocodeSingleLargeAptItem(it);
+        if (coords) {
+          it.lat = coords.lat;
+          it.lng = coords.lng;
+          if (typeof cacheAllMapGeocodeBatch === 'function') {
+            await cacheAllMapGeocodeBatch([{ court_code: it.court_code, case_no: it.case_no, item_no: it.item_no, lat: coords.lat, lng: coords.lng }]);
+          }
+          showLaMapStatus('', false);
+        } else {
+          showLaMapStatus(`[${it.case_no}] 주소를 좌표로 변환하지 못했습니다. 카카오맵 ↗ 버튼을 이용해 주세요.`, false);
+          setTimeout(() => showLaMapStatus('', false), 3500);
+          return;
+        }
+      }
+
+      largeAptMapState.selectedKey = key;
+      largeAptMapState.map.relayout();
+      largeAptMapState.map.setLevel(4);
+      largeAptMapState.map.panTo(new kakao.maps.LatLng(it.lat, it.lng));
+      renderLargeAptMapMarkers(largeAptMapState.filteredItems, false);
+      showLargeAptMapOverlay(it);
+    }
+
+    function initLargeAptKakaoMap() {
+      const fallback = document.getElementById('la-map-fallback');
+      const fallbackMsg = document.getElementById('la-map-fallback-msg');
+      if (typeof window.kakao === 'undefined' || !window.kakao.maps) {
+        if (fallback) fallback.classList.remove('hidden');
+        if (fallbackMsg) {
+          fallbackMsg.innerHTML = `카카오 디벨로퍼스 → JavaScript SDK 도메인에 현재 주소(<code>${chEscape(window.location.origin)}</code>) 등록 및 카카오맵 활성화(ON)를 확인해주세요.`;
+        }
+        return;
+      }
+
+      const setupMap = () => {
+        if (largeAptMapState.sdkReady && largeAptMapState.map) {
+          largeAptMapState.map.relayout();
+          renderLargeAptMapMarkers(largeAptMapState.filteredItems, !largeAptMapState.didInitialFit);
+          return;
+        }
+        largeAptMapState.sdkReady = true;
+        if (fallback) fallback.classList.add('hidden');
+        const mapEl = document.getElementById('large-apt-kakao-map');
+        if (!mapEl) return;
+        largeAptMapState.map = new kakao.maps.Map(mapEl, {
+          center: new kakao.maps.LatLng(37.53, 127.02),
+          level: 8,
+        });
+        largeAptMapState.map.addControl(new kakao.maps.ZoomControl(), kakao.maps.ControlPosition.RIGHT);
+        largeAptMapState.geocoder = new kakao.maps.services.Geocoder();
+        largeAptMapState.places = new kakao.maps.services.Places();
+        if (kakao.maps.MarkerClusterer) {
+          largeAptMapState.clusterer = new kakao.maps.MarkerClusterer({
+            map: largeAptMapState.map,
+            averageCenter: true,
+            minLevel: 8,
+            disableClickZoom: false,
+            styles: [{
+              width: '36px', height: '36px',
+              background: 'rgba(8, 145, 178, 0.9)',
+              borderRadius: '50%',
+              color: '#fff',
+              textAlign: 'center',
+              fontWeight: 'bold',
+              lineHeight: '36px',
+              fontSize: '12px',
+              border: '2px solid #a5f3fc',
+            }],
+          });
+        }
+        largeAptMapState.filteredItems = getFilteredLargeAptMapItems(largeAptMapState.filterMode);
+        renderLargeAptMapMarkers(largeAptMapState.filteredItems, true);
+        geocodeLargeAptFilteredItems(false);
+      };
+
+      if (typeof window.kakao.maps.Map === 'function' && window.kakao.maps.services) {
+        setupMap();
+      } else {
+        window.kakao.maps.load(setupMap);
+      }
+    }
+
+    function syncLargeAptMapFilter(subMode) {
+      largeAptMapState.filterMode = subMode || 'all';
+      largeAptMapState.filteredItems = getFilteredLargeAptMapItems(largeAptMapState.filterMode);
+      largeAptMapState.selectedKey = null;
+      if (typeof AuctionMapPopup !== 'undefined') {
+        AuctionMapPopup.close('largeApt');
+      }
+      if (largeAptMapState.sdkReady && largeAptMapState.map) {
+        renderLargeAptMapMarkers(largeAptMapState.filteredItems, true);
+        geocodeLargeAptFilteredItems(false);
+      } else {
+        updateLaGeoBadge(largeAptMapState.filteredItems);
+      }
+    }
+
+    function initLargeAptMapTab() {
+      largeAptMapState.filteredItems = getFilteredLargeAptMapItems(largeAptMapState.filterMode);
+      updateLaGeoBadge(largeAptMapState.filteredItems);
+      setTimeout(() => {
+        initLargeAptKakaoMap();
+        if (largeAptMapState.map) {
+          largeAptMapState.map.relayout();
+          if (!largeAptMapState.didInitialFit && largeAptMapState.markers.length > 0) {
+            fitLargeAptMapBounds();
+            largeAptMapState.didInitialFit = true;
+          }
+        }
+      }, 60);
     }
 
     window.addEventListener('DOMContentLoaded', () => {

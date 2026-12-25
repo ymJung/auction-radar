@@ -475,6 +475,47 @@ async def dashboard(request: Request) -> HTMLResponse:
         exclude_share_auction=True,
         only_unnotified=False,
     )
+    coords_map = load_property_coords_map()
+    large_apt_map_items: List[Dict[str, Any]] = []
+    for lp in large_apt_props:
+        cc = lp.court_code or ""
+        lat, lng = coords_map.get((cc, lp.case_no, int(lp.item_no)), (None, None))
+        if lat is None and lng is None:
+            for (_cc, cn, ino), val in coords_map.items():
+                if cn == lp.case_no and ino == int(lp.item_no) and val[0] is not None:
+                    lat, lng = val
+                    break
+        ratio_pct = round((lp.min_bid_price / lp.appraisal_price) * 100) if lp.appraisal_price > 0 else 100
+        pyeong = round(lp.exclusive_area_m2 / 3.3058, 1) if lp.exclusive_area_m2 > 0 else 0.0
+        large_apt_map_items.append(
+            {
+                "key": f"{cc}_{lp.case_no}_{int(lp.item_no)}",
+                "court_code": cc,
+                "court_name": lp.court_name,
+                "case_no": lp.case_no,
+                "item_no": int(lp.item_no),
+                "address": lp.address,
+                "clean_address": clean_address_for_kakao(lp.address),
+                "kakao_map_url": format_kakao_map_url(lp.address),
+                "property_type": lp.property_type,
+                "household_count": lp.bdsplanet.household_count if lp.bdsplanet else 0,
+                "exclusive_area_m2": lp.exclusive_area_m2,
+                "pyeong": pyeong,
+                "appraisal_price": lp.appraisal_price,
+                "min_bid_price": lp.min_bid_price,
+                "ratio_pct": ratio_pct,
+                "optimal_bid": lp.recommendation.optimal_bid if lp.recommendation else 0,
+                "conservative_bid": lp.recommendation.conservative_bid if lp.recommendation else 0,
+                "auction_date": lp.auction_date,
+                "failed_count": lp.failed_count,
+                "is_clean": (not lp.has_tenant) and (not lp.has_rights_defect),
+                "is_seoul": "서울" in (lp.address or ""),
+                "is_attractive": lp.is_attractive,
+                "attractiveness_score": lp.attractiveness_score,
+                "lat": lat,
+                "lng": lng,
+            }
+        )
 
     today_str = date.today().isoformat()
     active_non_share_props = [
@@ -516,6 +557,7 @@ async def dashboard(request: Request) -> HTMLResponse:
             "attractive_props": attractive_props,
             "rejected_props": rejected_props,
             "large_apt_props": large_apt_props,
+            "large_apt_map_items": large_apt_map_items,
             "history": history,
             "search_history": search_history,
             "failed_search_history": failed_search_history,
