@@ -199,6 +199,18 @@ def upsert_property(prop: AuctionProperty) -> AuctionProperty:
     return prop
 
 
+class CollectorJobPendingError(RuntimeError):
+    """수집기 워커에 단건 수집 작업이 등록되었으나 동기 대기 시간 내에 아직 완료되지 않았을 때 발생합니다."""
+
+    def __init__(self, case_no: str, job_id: int, job_status: str) -> None:
+        self.case_no = case_no
+        self.job_id = job_id
+        self.job_status = job_status
+        super().__init__(
+            f"사건({case_no}) 수집 작업(job_id={job_id}, status={job_status})이 진행 중입니다."
+        )
+
+
 def get_or_analyze_property_by_case_no(
     raw_case_input: str,
     overrides: Optional[dict[str, Any]] = None,
@@ -227,15 +239,21 @@ def get_or_analyze_property_by_case_no(
     )
 
     existing = load_property_by_case_no(norm_case, item_no=explicit_item_no)
-    if not force_reanalyze and not has_non_item_overrides and existing and existing.recommendation:
+    if (
+        not force_reanalyze
+        and not has_non_item_overrides
+        and existing
+        and (existing.recommendation or existing.is_share_sale)
+    ):
         passed_sanity, _ = validate_property_sanity(existing, raise_on_failure=False)
         exp_lawd, _, _ = resolve_lawd_cd(existing.address)
         lawd_matches = exp_lawd == "11000" or existing.molit.lawd_cd == exp_lawd
         if passed_sanity and lawd_matches:
-            prev_opt_bid = existing.recommendation.optimal_bid
+            prev_opt_bid = existing.recommendation.optimal_bid if existing.recommendation else None
             history = load_winning_history()
             existing = evaluate_and_recommend(existing, history)
-            if existing.recommendation and existing.recommendation.optimal_bid != prev_opt_bid:
+            new_opt_bid = existing.recommendation.optimal_bid if existing.recommendation else None
+            if new_opt_bid != prev_opt_bid:
                 upsert_property(existing)
             record_case_search_history(existing, source=search_source)
             return existing
@@ -258,9 +276,7 @@ def get_or_analyze_property_by_case_no(
     if existing:
         record_case_search_history(existing, source=search_source)
         return existing
-    raise RuntimeError(
-        f"사건({norm_case}) 수집 작업(job_id={job.id}, status={job.status})이 아직 완료되지 않았습니다."
-    )
+    raise CollectorJobPendingError(norm_case, job.id, job.status)
 
 
 def load_winning_history() -> List[WinningBidRecord]:

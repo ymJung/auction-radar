@@ -367,7 +367,10 @@ def claim_next_pending_job(worker_id: str) -> Optional[CollectorJob]:
                 """
                 SELECT id FROM collector_jobs
                 WHERE status = %s
-                ORDER BY id ASC
+                ORDER BY CASE
+                    WHEN job_type IN ('case_enrich', 'country_house_enrich') THEN 0
+                    ELSE 1
+                END ASC, id ASC
                 LIMIT 1
                 FOR UPDATE
                 """,

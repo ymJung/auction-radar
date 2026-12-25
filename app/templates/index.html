@@ -3250,8 +3250,56 @@
           return;
         }
 
+        if (data.queued && data.job_id) {
+          panel.innerHTML = `
+            <div class="rounded-xl bg-sky-950/60 border border-sky-500/50 p-4 text-xs text-sky-100 flex items-center justify-between gap-3">
+              <div>
+                <p class="font-bold text-white">⏳ [${data.case_no || caseInput}] 수집기 워커가 실시간 정밀 수집 중입니다 (Job #${data.job_id})</p>
+                <p id="analyze-queued-progress" class="text-sky-200/80 mt-0.5">대기열 처리 중... 완료되는 즉시 분석 결과가 표시됩니다.</p>
+              </div>
+              <span class="animate-spin inline-block w-4 h-4 border-2 border-sky-300 border-t-transparent rounded-full shrink-0"></span>
+            </div>
+          `;
+          showToast(`⏳ 수집기 워커에 정밀 수집 요청됨 (Job #${data.job_id}) — 완료 시 자동 표시됩니다.`);
+          pollCollectorJob(data.job_id, {
+            onProgress: (job) => {
+              const el = document.getElementById('analyze-queued-progress');
+              if (el) el.textContent = job.progress_message || '수집 진행 중...';
+            },
+            onDone: async () => {
+              try {
+                const retryRes = await fetch('/api/analyze-case', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ ...payload, force_reanalyze: false })
+                });
+                const retryData = await retryRes.json();
+                if (retryRes.ok && retryData.ok && retryData.property) {
+                  renderAnalyzedCaseResult(retryData);
+                  const retryRec = retryData.property.recommendation;
+                  const retryBidText = retryRec
+                    ? `적정 추천입찰가 ${formatEokManJs(retryRec.optimal_bid)}`
+                    : '🚫 지분매각 원천 제외';
+                  showToast(`✅ [${retryData.case_no}] 5단계 정밀 분석 완료! (매력도 ${retryData.property.attractiveness_score}점 · ${retryBidText})`);
+                }
+              } catch (err) {
+                console.error('queued analyze retry failed', err);
+              }
+            },
+            onError: (errMsg) => {
+              panel.innerHTML = `<div class="rounded-xl bg-rose-950/60 border border-rose-500/50 p-4 text-xs text-rose-200">수집 오류: ${errMsg}</div>`;
+              showToast(`❌ 수집 오류: ${errMsg}`, true);
+            },
+          });
+          return;
+        }
+
         renderAnalyzedCaseResult(data);
-        showToast(`✅ [${data.case_no}] 5단계 정밀 분석 완료! (매력도 ${data.property.attractiveness_score}점 · 적정 추천입찰가 ${formatEokManJs(data.property.recommendation.optimal_bid)})`);
+        const recObj = data.property && data.property.recommendation;
+        const bidSummary = recObj
+          ? `적정 추천입찰가 ${formatEokManJs(recObj.optimal_bid)}`
+          : (data.property && data.property.is_share_sale ? '🚫 지분매각 원천 제외' : '추천가 산출 제외');
+        showToast(`✅ [${data.case_no}] 5단계 정밀 분석 완료! (매력도 ${data.property.attractiveness_score}점 · ${bidSummary})`);
 
         if (openAiModalAfter) {
           currentAiModalState.isBulk = false;
@@ -3268,7 +3316,9 @@
           updateAiModalTextWithCustomQuestion();
         }
       } catch (e) {
-        panel.innerHTML = `<div class="rounded-xl bg-rose-950/60 border border-rose-500/50 p-4 text-xs text-rose-200">네트워크 오류가 발생했습니다.</div>`;
+        console.error('runCaseAnalysis error:', e);
+        const detail = (e && e.message) ? ` (${e.message})` : '';
+        panel.innerHTML = `<div class="rounded-xl bg-rose-950/60 border border-rose-500/50 p-4 text-xs text-rose-200">사건번호 분석 처리 중 오류가 발생했습니다.${detail}</div>`;
         showToast('사건번호 분석 요청 중 오류가 발생했습니다.', true);
       } finally {
         btnRun.disabled = false;
@@ -6082,7 +6132,7 @@
       const raw = (input ? input.value : '').trim();
       if (!raw) return;
       switchMainView('main');
-      const targetInput = document.getElementById('case-no-input');
+      const targetInput = document.getElementById('analyze-case-input');
       if (targetInput) {
         targetInput.value = raw;
       }

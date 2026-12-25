@@ -19,6 +19,7 @@ from app.analyzer import (
 )
 from app.config import settings
 from app.database import (
+    CollectorJobPendingError,
     count_country_houses,
     ensure_seeded,
     get_country_house,
@@ -716,11 +717,21 @@ async def analyze_case_endpoint(payload: CaseAnalyzeRequest) -> Dict[str, Any]:
         "built_year": payload.built_year,
         "total_floors": payload.total_floors,
     }
-    prop = get_or_analyze_property_by_case_no(
-        payload.case_no,
-        overrides=overrides,
-        force_reanalyze=payload.force_reanalyze,
-    )
+    try:
+        prop = get_or_analyze_property_by_case_no(
+            payload.case_no,
+            overrides=overrides,
+            force_reanalyze=payload.force_reanalyze,
+        )
+    except CollectorJobPendingError as pending_exc:
+        return {
+            "ok": True,
+            "queued": True,
+            "case_no": norm_case,
+            "job_id": pending_exc.job_id,
+            "job_status": pending_exc.job_status,
+            "message": str(pending_exc),
+        }
     tg_result: Optional[Dict[str, Any]] = None
     if payload.send_telegram:
         tg_result = await send_telegram_case_analysis(prop.case_no)
