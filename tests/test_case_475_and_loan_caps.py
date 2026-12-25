@@ -569,3 +569,44 @@ def test_9_household_count_blocks_non_complex_tokens_and_district_inflation(monk
     ) == 0
     assert len(called) > 0
 
+
+def test_10_subway_station_500m_filter_and_lookup():
+    """500m 역세권 판별(하버사인 직선거리 · 격자 인덱스 · 환승역 노선 병합) 및 경계값 검증"""
+    from shared.subway_stations import (
+        STATION_AREA_RADIUS_M,
+        find_nearest_subway_station,
+        get_loaded_station_count,
+    )
+
+    assert STATION_AREA_RADIUS_M == 500
+    assert get_loaded_station_count() >= 600
+
+    # 강남역 바로 앞 (≤300m 초역세권 & 환승역)
+    near_gn = find_nearest_subway_station(37.4981, 127.0280)
+    assert near_gn is not None
+    assert near_gn["station_name"] == "강남역"
+    assert near_gn["is_station_area"] is True
+    assert near_gn["is_super_station_area"] is True
+    assert near_gn["station_distance_m"] <= 50
+    assert "2호선" in near_gn["station_lines"]
+
+    # 강남역에서 약 420m 떨어진 지점 (≤500m 역세권, >300m)
+    mid_gn = find_nearest_subway_station(37.4981 + 0.0038, 127.0280)
+    assert mid_gn is not None
+    assert mid_gn["is_station_area"] is True
+    assert mid_gn["is_super_station_area"] is False
+    assert 350 <= mid_gn["station_distance_m"] <= 500
+
+    # GTX-A 동탄역 인근 (≤500m 역세권)
+    near_dt = find_nearest_subway_station(37.2005, 127.0958)
+    assert near_dt is not None
+    assert near_dt["station_name"] == "동탄역"
+    assert near_dt["is_station_area"] is True
+    assert "GTX-A" in near_dt["station_lines"]
+
+    # 역이 없는 산간/외곽 지점 또는 None → 역세권 미해당
+    assert find_nearest_subway_station(None, None) is None
+    far_rural = find_nearest_subway_station(37.8500, 127.5500)
+    assert far_rural is None or far_rural["is_station_area"] is False
+
+

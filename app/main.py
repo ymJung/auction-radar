@@ -79,6 +79,7 @@ from shared.auction_utils import (
     normalize_case_no,
 )
 from shared.jobs_store import get_collector_health, get_collector_job, list_collector_jobs
+from shared.subway_stations import STATION_AREA_RADIUS_M, find_nearest_subway_station
 import asyncio
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -477,19 +478,25 @@ async def dashboard(request: Request) -> HTMLResponse:
     )
     coords_map = load_property_coords_map()
     large_apt_map_items: List[Dict[str, Any]] = []
+    large_apt_station_map: Dict[str, Dict[str, Any]] = {}
     for lp in large_apt_props:
         cc = lp.court_code or ""
+        la_key = f"{cc}_{lp.case_no}_{int(lp.item_no)}"
         lat, lng = coords_map.get((cc, lp.case_no, int(lp.item_no)), (None, None))
         if lat is None and lng is None:
             for (_cc, cn, ino), val in coords_map.items():
                 if cn == lp.case_no and ino == int(lp.item_no) and val[0] is not None:
                     lat, lng = val
                     break
+        st_info = find_nearest_subway_station(lat, lng)
+        is_station_area = bool(st_info and st_info["is_station_area"])
+        if st_info:
+            large_apt_station_map[la_key] = st_info
         ratio_pct = round((lp.min_bid_price / lp.appraisal_price) * 100) if lp.appraisal_price > 0 else 100
         pyeong = round(lp.exclusive_area_m2 / 3.3058, 1) if lp.exclusive_area_m2 > 0 else 0.0
         large_apt_map_items.append(
             {
-                "key": f"{cc}_{lp.case_no}_{int(lp.item_no)}",
+                "key": la_key,
                 "court_code": cc,
                 "court_name": lp.court_name,
                 "case_no": lp.case_no,
@@ -510,6 +517,12 @@ async def dashboard(request: Request) -> HTMLResponse:
                 "failed_count": lp.failed_count,
                 "is_clean": (not lp.has_tenant) and (not lp.has_rights_defect),
                 "is_seoul": "서울" in (lp.address or ""),
+                "is_station_area": is_station_area,
+                "nearest_station_name": st_info["station_name"] if st_info else "",
+                "nearest_station_lines": st_info["station_line_summary"] if st_info else "",
+                "nearest_station_distance_m": st_info["station_distance_m"] if st_info else None,
+                "nearest_station_walk_min": st_info["station_walk_min"] if st_info else None,
+                "station_badge": st_info["station_badge"] if st_info else "",
                 "is_attractive": lp.is_attractive,
                 "attractiveness_score": lp.attractiveness_score,
                 "lat": lat,
@@ -558,6 +571,8 @@ async def dashboard(request: Request) -> HTMLResponse:
             "rejected_props": rejected_props,
             "large_apt_props": large_apt_props,
             "large_apt_map_items": large_apt_map_items,
+            "large_apt_station_map": large_apt_station_map,
+            "station_area_radius_m": STATION_AREA_RADIUS_M,
             "history": history,
             "search_history": search_history,
             "failed_search_history": failed_search_history,
@@ -570,6 +585,7 @@ async def dashboard(request: Request) -> HTMLResponse:
                 "zero_gap_count": zero_gap_count,
                 "redev_count": redev_count,
                 "large_apt_count": len(large_apt_props),
+                "large_apt_station_count": sum(1 for x in large_apt_map_items if x["is_station_area"]),
                 "large_apt_min_households": settings.LARGE_APT_MIN_HOUSEHOLDS,
                 "country_house_count": count_country_houses(),
                 "curated_good_count": curated_good_count,
@@ -1637,6 +1653,7 @@ async def get_all_map_properties(
         type_counts[type_group] = type_counts.get(type_group, 0) + 1
         ratio_pct = round((p.min_bid_price / p.appraisal_price) * 100) if p.appraisal_price > 0 else 0
         pyeong = round(p.exclusive_area_m2 / 3.3058, 1) if p.exclusive_area_m2 > 0 else 0.0
+        st_info = find_nearest_subway_station(lat, lng)
 
         items.append(
             {
@@ -1675,6 +1692,13 @@ async def get_all_map_properties(
                 "building_age_years": p.bdsplanet.building_age_years if p.bdsplanet else 0,
                 "is_redev_zone": p.asil.is_redev_zone if p.asil else False,
                 "can_zero_gap_invest": p.official_price.can_zero_gap_invest if p.official_price else False,
+                "is_station_area": bool(st_info and st_info["is_station_area"]),
+                "is_super_station_area": bool(st_info and st_info["is_super_station_area"]),
+                "nearest_station_name": st_info["station_name"] if st_info else "",
+                "nearest_station_lines": st_info["station_line_summary"] if st_info else "",
+                "nearest_station_distance_m": st_info["station_distance_m"] if st_info else None,
+                "nearest_station_walk_min": st_info["station_walk_min"] if st_info else None,
+                "station_badge": st_info["station_badge"] if st_info else "",
                 "lat": lat,
                 "lng": lng,
             }
@@ -1685,6 +1709,7 @@ async def get_all_map_properties(
         "summary": {
             "total": len(items),
             "geocoded": geocoded_count,
+            "station_area": sum(1 for x in items if x["is_station_area"]),
             "excluded_share_sale": excluded_share_count,
             "excluded_closed": excluded_closed_count,
             "attractive": sum(1 for x in items if x["is_attractive"]),
@@ -1764,6 +1789,7 @@ async def get_curated_good_properties() -> Dict[str, Any]:
         "deep_discount": 0,
         "zero_gap": 0,
         "large_apt": 0,
+        "station_area": 0,
         "seoul": 0,
         "gyeonggi": 0,
         "soon_14d": 0,
@@ -1835,6 +1861,16 @@ async def get_curated_good_properties() -> Dict[str, Any]:
             highlights.append(f"⏰ D-{d_day}")
 
         lat, lng = coords_map.get((p.court_code or "", p.case_no, int(p.item_no)), (None, None))
+        if lat is None and lng is None:
+            for (_cc, cn, ino), val in coords_map.items():
+                if cn == p.case_no and ino == int(p.item_no) and val[0] is not None:
+                    lat, lng = val
+                    break
+        st_info = find_nearest_subway_station(lat, lng)
+        is_station_area = bool(st_info and st_info["is_station_area"])
+        if is_station_area and st_info:
+            highlights.append(f"🚇 {st_info['station_name']} {st_info['station_distance_m']}m")
+
         counts["total"] += 1
         if grade in ("S", "A"):
             counts["top_clean"] += 1
@@ -1844,6 +1880,8 @@ async def get_curated_good_properties() -> Dict[str, Any]:
             counts["zero_gap"] += 1
         if is_large_apt:
             counts["large_apt"] += 1
+        if is_station_area:
+            counts["station_area"] += 1
         if is_seoul:
             counts["seoul"] += 1
         if is_gyeonggi:
@@ -1886,6 +1924,13 @@ async def get_curated_good_properties() -> Dict[str, Any]:
                 "is_large_apt": is_large_apt,
                 "is_deep_discount": is_deep_discount,
                 "is_zero_gap": is_zero_gap,
+                "is_station_area": is_station_area,
+                "is_super_station_area": bool(st_info and st_info["is_super_station_area"]),
+                "nearest_station_name": st_info["station_name"] if st_info else "",
+                "nearest_station_lines": st_info["station_line_summary"] if st_info else "",
+                "nearest_station_distance_m": st_info["station_distance_m"] if st_info else None,
+                "nearest_station_walk_min": st_info["station_walk_min"] if st_info else None,
+                "station_badge": st_info["station_badge"] if st_info else "",
                 "is_seoul": is_seoul,
                 "is_gyeonggi": is_gyeonggi,
                 "is_soon_14d": is_soon_14d,

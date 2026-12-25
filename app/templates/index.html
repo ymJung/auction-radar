@@ -233,6 +233,10 @@
             class="cur-theme-btn px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-800 text-slate-200 hover:bg-slate-700 border border-slate-700 transition">
             🏙 500세대+ 대단지 <span id="cur-cnt-large_apt" class="ml-1 text-cyan-300">0</span>
           </button>
+          <button type="button" onclick="setCuratedTheme('station_area')" id="cur-tab-station_area"
+            class="cur-theme-btn px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-800 text-slate-200 hover:bg-slate-700 border border-slate-700 transition">
+            🚇 역세권 500m <span id="cur-cnt-station_area" class="ml-1 text-violet-300">0</span>
+          </button>
           <button type="button" onclick="setCuratedTheme('seoul')" id="cur-tab-seoul"
             class="cur-theme-btn px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-800 text-slate-200 hover:bg-slate-700 border border-slate-700 transition">
             📍 서울 유망 <span id="cur-cnt-seoul" class="ml-1 text-emerald-300">0</span>
@@ -252,7 +256,7 @@
         </div>
 
         <!-- 세부 필터 & 정렬 바 -->
-        <div class="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs pt-2 border-t border-slate-800/80">
+        <div class="grid grid-cols-2 sm:grid-cols-6 gap-2 text-xs pt-2 border-t border-slate-800/80">
           <select id="cur-filter-type" onchange="renderCuratedGrid(true)"
             class="rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-slate-100">
             <option value="all">건물타입 전체</option>
@@ -282,7 +286,11 @@
             <input type="checkbox" id="cur-filter-clean" onchange="renderCuratedGrid(true)" class="rounded border-slate-600 bg-slate-800 text-teal-500">
             <span>✅ 권리깨끗만</span>
           </label>
-          <input type="text" id="cur-filter-q" oninput="renderCuratedGrid(true)" placeholder="지역·단지명·사건번호 검색"
+          <label class="inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-violet-200 cursor-pointer">
+            <input type="checkbox" id="cur-filter-station" onchange="renderCuratedGrid(true)" class="rounded border-slate-600 bg-slate-800 text-violet-500">
+            <span>🚇 역세권(500m)</span>
+          </label>
+          <input type="text" id="cur-filter-q" oninput="renderCuratedGrid(true)" placeholder="지역·역명·단지명·사건번호"
             class="col-span-2 sm:col-span-1 rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-slate-100 placeholder-slate-500 focus:outline-none focus:border-teal-500">
         </div>
       </div>
@@ -609,6 +617,10 @@
               class="la-filter-btn px-3 py-1.5 rounded-lg font-medium bg-slate-800 text-sky-300 hover:bg-slate-700 border border-slate-700 transition">
               📍 서울 ({{ la_seoul_cnt }})
             </button>
+            <button type="button" onclick="filterLargeAptView('station')" id="la-filter-station"
+              class="la-filter-btn px-3 py-1.5 rounded-lg font-medium bg-slate-800 text-violet-300 hover:bg-slate-700 border border-slate-700 transition">
+              🚇 역세권 500m ({{ stats.large_apt_station_count }})
+            </button>
           </div>
           <div class="flex items-center gap-1.5 text-xs">
             <span class="text-slate-400 font-medium mr-1">정렬:</span>
@@ -684,6 +696,7 @@
         {% set is_clean = (not p.has_tenant) and (not p.has_rights_defect) %}
         {% set pyeong = (p.exclusive_area_m2 / 3.3058) | round(1) %}
         {% set la_key = (p.court_code or '') ~ '_' ~ p.case_no ~ '_' ~ p.item_no %}
+        {% set la_st = large_apt_station_map.get(la_key) %}
         <article
           id="la-card-{{ la_key }}"
           data-la-key="{{ la_key }}"
@@ -692,6 +705,7 @@
           data-failed="{{ p.failed_count }}"
           data-clean="{{ 'true' if is_clean else 'false' }}"
           data-seoul="{{ 'true' if '서울' in p.address else 'false' }}"
+          data-station-area="{{ 'true' if (la_st and la_st.is_station_area) else 'false' }}"
           data-auction-date="{{ p.auction_date or '9999-12-31' }}"
           data-min-bid="{{ p.min_bid_price }}"
           data-ratio="{{ ratio_pct }}">
@@ -719,6 +733,11 @@
                 {% if p.is_attractive %}
                 <span class="px-2 py-1 rounded-full text-[11px] font-extrabold bg-emerald-600/30 text-emerald-200 border border-emerald-400/40">
                   ★ {{ p.attractiveness_score }}점
+                </span>
+                {% endif %}
+                {% if la_st and la_st.is_station_area %}
+                <span class="px-2.5 py-1 rounded-full text-xs font-bold bg-violet-500/20 text-violet-200 border border-violet-400/45" title="{{ la_st.station_line_summary }}">
+                  🚇 {{ la_st.station_name }} {{ la_st.station_distance_m }}m
                 </span>
                 {% endif %}
               </div>
@@ -1172,6 +1191,10 @@
             <label class="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
               <input type="checkbox" id="am-filter-large" onchange="applyAllMapFilters()" class="rounded border-slate-600 bg-slate-800 text-cyan-500">
               <span>🏙 {{ stats.large_apt_min_households }}세대+ 대단지</span>
+            </label>
+            <label class="inline-flex items-center gap-1.5 text-violet-200 cursor-pointer">
+              <input type="checkbox" id="am-filter-station" onchange="applyAllMapFilters()" class="rounded border-slate-600 bg-slate-800 text-violet-500">
+              <span>🚇 역세권(500m)</span>
             </label>
             <label class="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
               <input type="checkbox" id="am-filter-exclude-under-20py" onchange="applyAllMapFilters()" class="rounded border-slate-600 bg-slate-800 text-amber-500">
@@ -2569,11 +2592,13 @@
         const failed = parseInt(card.dataset.failed || '0', 10);
         const isClean = card.dataset.clean === 'true';
         const isSeoul = card.dataset.seoul === 'true';
+        const isStation = card.dataset.stationArea === 'true';
         let show = true;
         if (subMode === '1000') show = hh >= 1000;
         else if (subMode === 'clean') show = isClean;
         else if (subMode === 'failed') show = failed >= 1;
         else if (subMode === 'seoul') show = isSeoul;
+        else if (subMode === 'station') show = isStation;
         card.classList.toggle('hidden', !show);
         if (show) visibleCount += 1;
       });
@@ -5249,6 +5274,7 @@
     function applyAllMapFilters() {
       const onlyAttr = document.getElementById('am-filter-attractive')?.checked || false;
       const onlyLarge = document.getElementById('am-filter-large')?.checked || false;
+      const onlyStation = document.getElementById('am-filter-station')?.checked || false;
       const excludeUnder20Py = document.getElementById('am-filter-exclude-under-20py')?.checked || false;
       const q = (document.getElementById('am-filter-q')?.value || '').trim().toLowerCase();
       const minHH = {{ stats.large_apt_min_households }};
@@ -5257,9 +5283,10 @@
         if (amState.activeType !== 'all' && it.type_group !== amState.activeType) return false;
         if (onlyAttr && !it.is_attractive) return false;
         if (onlyLarge && (it.household_count || 0) < minHH) return false;
+        if (onlyStation && !it.is_station_area) return false;
         if (excludeUnder20Py && (Number(it.pyeong) || 0) <= 20) return false;
         if (q) {
-          const hay = `${it.address} ${it.case_no} ${it.property_type} ${it.court_name}`.toLowerCase();
+          const hay = `${it.address} ${it.case_no} ${it.property_type} ${it.court_name} ${it.nearest_station_name || ''}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -5304,6 +5331,7 @@
             </span>
             ${it.is_attractive ? `<span class="px-1.5 py-0.5 rounded font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">★ ${it.attractiveness_score}점</span>` : ''}
             ${it.household_count >= 500 ? `<span class="px-1.5 py-0.5 rounded font-bold bg-cyan-500/20 text-cyan-200 border border-cyan-500/40">${it.household_count.toLocaleString()}세대</span>` : ''}
+            ${it.is_station_area && it.nearest_station_name ? `<span class="px-1.5 py-0.5 rounded font-bold bg-violet-500/20 text-violet-200 border border-violet-400/40">🚇 ${chEscape(it.nearest_station_name)} ${it.nearest_station_distance_m}m</span>` : ''}
             <span class="ml-auto text-slate-400">${geoDot} ${chEscape(it.case_no)}</span>
           </div>
           <p class="text-xs font-bold text-white truncate" title="${chEscape(it.address)}">${chEscape(it.address)}</p>
@@ -5371,9 +5399,19 @@
     function showAmInfoOverlay(it) {
       if (!amState.sdkReady || !amState.map || it.lat === null || it.lng === null) return;
       const st = amTypeStyle(it.type_group);
+      const badges = [];
+      if (it.is_station_area && it.nearest_station_name) {
+        badges.push({
+          text: `🚇 ${it.nearest_station_name} ${it.nearest_station_distance_m}m`,
+          bg: 'rgba(139,92,246,0.25)',
+          color: '#ddd6fe',
+          border: 'rgba(167,139,250,0.55)',
+        });
+      }
       amState.activeOverlay = AuctionMapPopup.openCard('all-map', amState.map, it.lat, it.lng, {
         accentColor: st.color,
         zIndex: 110,
+        badges,
         headerText: it.property_type,
         headerColor: st.color,
         headerSub: it.case_no,
@@ -5406,6 +5444,7 @@
                   ? `<span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">✅ 매력 매물 (${it.attractiveness_score}점)</span>`
                   : `<span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-800 text-slate-300 border border-slate-700">${chEscape(it.status)}</span>`}
                 ${it.household_count > 0 ? `<span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-cyan-500/20 text-cyan-200 border border-cyan-500/40">🏙 ${it.household_count.toLocaleString()}세대</span>` : ''}
+                ${it.is_station_area && it.nearest_station_name ? `<span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-violet-500/20 text-violet-200 border border-violet-400/45">🚇 ${chEscape(it.nearest_station_name)} ${it.nearest_station_distance_m}m (도보 ${it.nearest_station_walk_min}분)</span>` : ''}
                 ${it.is_redev_zone ? '<span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-orange-500/20 text-orange-300 border border-orange-500/40">🔥 재개발구역</span>' : ''}
                 ${it.can_zero_gap_invest ? '<span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-sky-500/20 text-sky-300 border border-sky-500/40">💎 126% 한도 내</span>' : ''}
               </div>
@@ -5743,10 +5782,19 @@
         : (it.grade === 'A'
           ? { text: '⭐ A급', bg: 'rgba(16,185,129,0.22)', color: '#a7f3d0', border: 'rgba(16,185,129,0.5)' }
           : { text: `${it.grade || ''}급`, bg: 'rgba(148,163,184,0.2)', color: '#cbd5e1', border: 'rgba(148,163,184,0.35)' });
+      const badges = [gradeBadge];
+      if (it.is_station_area && it.nearest_station_name) {
+        badges.push({
+          text: `🚇 ${it.nearest_station_name} ${it.nearest_station_distance_m}m`,
+          bg: 'rgba(139,92,246,0.25)',
+          color: '#ddd6fe',
+          border: 'rgba(167,139,250,0.55)',
+        });
+      }
       curatedState.activeOverlay = AuctionMapPopup.openCard('curated', curatedState.map, it.lat, it.lng, {
         accentColor: st.color,
         zIndex: 110,
-        badges: [gradeBadge],
+        badges,
         headerText: it.property_type,
         headerColor: st.color,
         title: it.address,
@@ -5979,6 +6027,7 @@
         setTxt('cur-cnt-deep_discount', c.deep_discount);
         setTxt('cur-cnt-zero_gap', c.zero_gap);
         setTxt('cur-cnt-large_apt', c.large_apt);
+        setTxt('cur-cnt-station_area', c.station_area);
         setTxt('cur-cnt-seoul', c.seoul);
         setTxt('cur-cnt-gyeonggi', c.gyeonggi);
         setTxt('cur-cnt-soon_14d', c.soon_14d);
@@ -6018,6 +6067,7 @@
       const maxPrice = parseInt(document.getElementById('cur-filter-price')?.value || '0', 10) || 0;
       const sortKey = document.getElementById('cur-sort')?.value || 'grade_score';
       const onlyClean = document.getElementById('cur-filter-clean')?.checked || false;
+      const onlyStation = document.getElementById('cur-filter-station')?.checked || false;
       const q = (document.getElementById('cur-filter-q')?.value || '').trim().toLowerCase();
 
       const filtered = curatedState.items.filter(it => {
@@ -6025,14 +6075,16 @@
         if (curatedState.theme === 'deep_discount' && !it.is_deep_discount) return false;
         if (curatedState.theme === 'zero_gap' && !it.is_zero_gap) return false;
         if (curatedState.theme === 'large_apt' && !it.is_large_apt) return false;
+        if (curatedState.theme === 'station_area' && !it.is_station_area) return false;
         if (curatedState.theme === 'seoul' && !it.is_seoul) return false;
         if (curatedState.theme === 'gyeonggi' && !it.is_gyeonggi) return false;
         if (curatedState.theme === 'soon_14d' && !it.is_soon_14d) return false;
         if (typeFilter !== 'all' && it.type_group !== typeFilter) return false;
         if (maxPrice > 0 && it.min_bid_price > maxPrice) return false;
         if (onlyClean && !it.is_clean) return false;
+        if (onlyStation && !it.is_station_area) return false;
         if (q) {
-          const hay = `${it.address} ${it.case_no} ${it.property_type} ${it.court_name}`.toLowerCase();
+          const hay = `${it.address} ${it.case_no} ${it.property_type} ${it.court_name} ${it.nearest_station_name || ''}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -6535,6 +6587,7 @@
         if (mode === 'clean') return Boolean(it.is_clean);
         if (mode === 'failed') return (it.failed_count || 0) >= 1;
         if (mode === 'seoul') return Boolean(it.is_seoul);
+        if (mode === 'station') return Boolean(it.is_station_area);
         return true;
       });
     }
@@ -6595,6 +6648,9 @@
       ];
       if (it.is_clean) {
         badges.push({ text: '✅ 깨끗', bg: 'rgba(16,185,129,0.22)', color: '#a7f3d0', border: 'rgba(16,185,129,0.5)' });
+      }
+      if (it.is_station_area && it.nearest_station_name) {
+        badges.push({ text: `🚇 ${it.nearest_station_name} ${it.nearest_station_distance_m}m`, bg: 'rgba(139,92,246,0.25)', color: '#ddd6fe', border: 'rgba(167,139,250,0.55)' });
       }
       AuctionMapPopup.openCard('largeApt', largeAptMapState.map, it.lat, it.lng, {
         accentColor,
