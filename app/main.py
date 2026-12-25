@@ -140,6 +140,7 @@ class CaseAnalyzeRequest(BaseModel):
     total_floors: Optional[int] = None
     strategies: Optional[List[str]] = None
     available_cash: Optional[int] = None
+    annual_income: Optional[int] = None
 
 
 class NewWinningBidInput(BaseModel):
@@ -607,6 +608,10 @@ async def get_property_ai_discussion_text(
         default=None,
         description="보유 가용 현금(자기자본, 원 단위)",
     ),
+    annual_income: Optional[int] = Query(
+        default=None,
+        description="차주 연소득(원 단위, 입력 시 스트레스 DSR +3.0%p 한도 자동 적용)",
+    ),
 ) -> Dict[str, Any]:
     """
     특정 경매 매물(사건번호)의 상세 내용과 선택한 자금 유동성/대출 전략 시뮬레이션을
@@ -617,15 +622,22 @@ async def get_property_ai_discussion_text(
     if not norm_case:
         raise HTTPException(status_code=400, detail="유효한 사건번호를 입력해주세요.")
     overrides = {"item_no": item_no} if item_no is not None else None
-    prop = get_or_analyze_property_by_case_no(case_no, overrides=overrides)
+    try:
+        prop = get_or_analyze_property_by_case_no(case_no, overrides=overrides)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     liquidity = evaluate_funding_strategies(
-        prop, strategies=strategies, available_cash=available_cash
+        prop,
+        strategies=strategies,
+        available_cash=available_cash,
+        annual_income=annual_income,
     )
     text = build_ai_discussion_text(
         prop,
         include_prompt=include_prompt,
         strategies=strategies,
         available_cash=available_cash,
+        annual_income=annual_income,
     )
     return {
         "ok": True,
@@ -732,6 +744,8 @@ async def analyze_case_endpoint(payload: CaseAnalyzeRequest) -> Dict[str, Any]:
             "job_status": pending_exc.job_status,
             "message": str(pending_exc),
         }
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     tg_result: Optional[Dict[str, Any]] = None
     if payload.send_telegram:
         tg_result = await send_telegram_case_analysis(prop.case_no)
@@ -740,6 +754,7 @@ async def analyze_case_endpoint(payload: CaseAnalyzeRequest) -> Dict[str, Any]:
         prop,
         strategies=payload.strategies,
         available_cash=payload.available_cash,
+        annual_income=payload.annual_income,
     )
 
     return {
@@ -756,6 +771,7 @@ async def analyze_case_endpoint(payload: CaseAnalyzeRequest) -> Dict[str, Any]:
             include_prompt=True,
             strategies=payload.strategies,
             available_cash=payload.available_cash,
+            annual_income=payload.annual_income,
         ),
         "telegram": tg_result,
     }

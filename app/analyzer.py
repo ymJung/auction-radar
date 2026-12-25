@@ -93,10 +93,67 @@ REGULATED_GENERAL_AUCTION_LTV = 0.40
 NON_REGULATED_GENERAL_AUCTION_1ST_LTV = 0.70
 NON_REGULATED_GENERAL_AUCTION_MAX_LTV = 0.80
 
+# 2026 수도권·규제지역 주담대 시가 구간별 절대 상한 캡 (원)
+REGULATED_TIER1_PRICE_LIMIT_WON = 1_500_000_000  # 15억 이하: 최대 6억
+REGULATED_TIER1_LOAN_CAP_WON = 600_000_000
+REGULATED_TIER2_PRICE_LIMIT_WON = 2_500_000_000  # 15억 초과 ~ 25억 이하: 최대 4억
+REGULATED_TIER2_LOAN_CAP_WON = 400_000_000
+REGULATED_TIER3_LOAN_CAP_WON = 200_000_000       # 25억 초과: 최대 2억
+
+# 2026 스트레스 DSR 가산 기준 (수도권·규제지역 +3.0%p)
+STRESS_DSR_DEFAULT_BASE_RATE = 0.042
+STRESS_DSR_ADDON_RATE = 0.03
+STRESS_DSR_DEFAULT_MATURITY_YEARS = 30
+STRESS_DSR_RATIO_1ST = 0.40
+
 NEWBORN_SPECIAL_PRICE_CAP_WON = 900_000_000
 NEWBORN_SPECIAL_LOAN_CAP_WON = 400_000_000
 
+POLICY_MORTGAGE_PRICE_CAP_WON = 600_000_000
+
 WINTER_HEATING_MONTHS = frozenset({11, 12, 1, 2, 3})
+
+
+def compute_regulated_mortgage_cap(
+    price_basis: int,
+    is_regulated: bool,
+    is_officetel: bool = False,
+) -> Tuple[Optional[int], str]:
+    """
+    2026년 수도권·규제지역 주택담보대출 시가 구간별 절대 상한 캡을 반환합니다.
+    - 15억 이하: 6억 원
+    - 15억 초과 ~ 25억 이하: 4억 원
+    - 25억 초과: 2억 원
+    비규제지역 또는 오피스텔(준주택)은 절대 상한 캡 미적용(None)을 반환합니다.
+    """
+    if not is_regulated or is_officetel:
+        return None, "비규제/오피스텔 (절대 상한 캡 미적용)"
+    if price_basis <= REGULATED_TIER1_PRICE_LIMIT_WON:
+        return REGULATED_TIER1_LOAN_CAP_WON, "시가 15억 이하 (절대 상한 6억)"
+    if price_basis <= REGULATED_TIER2_PRICE_LIMIT_WON:
+        return REGULATED_TIER2_LOAN_CAP_WON, "시가 15억 초과~25억 이하 (절대 상한 4억)"
+    return REGULATED_TIER3_LOAN_CAP_WON, "시가 25억 초과 (절대 상한 2억)"
+
+
+def calculate_stress_dsr_loan_limit(
+    annual_income_won: Optional[int],
+    base_rate: float = STRESS_DSR_DEFAULT_BASE_RATE,
+    stress_addon: float = STRESS_DSR_ADDON_RATE,
+    maturity_years: int = STRESS_DSR_DEFAULT_MATURITY_YEARS,
+    dsr_ratio: float = STRESS_DSR_RATIO_1ST,
+) -> Optional[int]:
+    """
+    스트레스 DSR(+3.0%p 가산금리, 원리금균등분할상환) 기준 최대 대출 가능 한도를 산출합니다.
+    annual_income_won이 미입력이거나 0 이하이면 None을 반환합니다.
+    """
+    if annual_income_won is None or annual_income_won <= 0:
+        return None
+    stress_rate = max(0.001, float(base_rate) + float(stress_addon))
+    monthly_rate = stress_rate / 12.0
+    total_months = max(12, int(maturity_years) * 12)
+    max_monthly_payment = (float(annual_income_won) * float(dsr_ratio)) / 12.0
+    pv = max_monthly_payment * (1.0 - (1.0 + monthly_rate) ** (-total_months)) / monthly_rate
+    return max(0, int(round(pv, -4)))
 
 
 class AuctionParsingSanityError(ValueError):
@@ -356,6 +413,9 @@ def validate_property_sanity(
     failed_count: Optional[int] = None,
     raise_on_error: bool = False,
     raise_on_failure: bool = False,
+    estimated_market_value: int = 0,
+    market_is_verified: bool = False,
+    max_market_gap_ratio: float = 0.40,
 ) -> Tuple[bool, List[str]]:
     """
     Rule-based Validation (이상치 검증 가드레일):
@@ -364,6 +424,8 @@ def validate_property_sanity(
        치명적 파싱 오류로 판정하여 경고를 띄우고 파이프라인 중단/재검증 플래그를 반환합니다.
     2) 최저매각가격이 감정평가액보다 큰 역전 현상을 감지합니다.
     3) 유찰 1~3회 물건의 최저매각가격이 감정가의 20% 미만으로 비정상 급락한 경우(파싱 오류 또는 극소 지분)를 감지합니다.
+    4) 전용면적 대비 감정가 평당 단가가 비현실적으로 높은 상한 이상치(비강남·용산 1.2억/평 초과, 강남·용산 2.5억/평 초과)를 감지합니다.
+    5) 검증된 교차 시세와 법원 감정가의 괴리율이 임계치(기본 ±40%)를 초과하면 리포트 산출 차단 및 재검증 플래그를 반환합니다.
     """
     explicit_share = False
     if isinstance(address, AuctionProperty):
@@ -425,6 +487,49 @@ def validate_property_sanity(
         warnings.append(msg)
         if should_raise:
             raise AuctionParsingSanityError(msg)
+
+    # 4) 평당 감정가 상한 이상치 감지 (예: 성동구 59.8㎡ 48억 = 평당 2.65억/평 등 타 물건/광고 혼입 차단)
+    if (
+        appraisal_price > 0
+        and exclusive_area_m2 >= 15.0
+        and not is_share_auction
+    ):
+        pyeong = exclusive_area_m2 / 3.3058
+        price_per_pyeong = appraisal_price / pyeong
+        upper_cap_per_pyeong = (
+            250_000_000 if is_prime_gangnam_yongsan_zone(addr) else 120_000_000
+        )
+        if price_per_pyeong > upper_cap_per_pyeong:
+            msg = (
+                f"🚨 [평당 감정가 상한 이상치 경고 · Sanity Check 실패] 전용 {exclusive_area_m2}㎡(약 {pyeong:.1f}평) 대비 "
+                f"감정가({appraisal_price:,}원)가 평당 약 {int(price_per_pyeong // 10000):,}만원/평으로 "
+                f"지역 허용 상한({upper_cap_per_pyeong // 10000:,}만원/평)을 초과합니다. "
+                f"타 물건 금액 혼입 또는 단위 변환 오류 가능성이 높으므로 리포트 산출을 차단하고 재검증이 필수입니다."
+            )
+            warnings.append(msg)
+            if should_raise:
+                raise AuctionParsingSanityError(msg)
+
+    # 5) 검증된 교차 시세와 법원 감정가 괴리율(±40% 초과) 이상치 감지
+    if (
+        appraisal_price > 0
+        and estimated_market_value > 0
+        and market_is_verified
+        and not is_share_auction
+    ):
+        gap_ratio = abs(estimated_market_value - appraisal_price) / appraisal_price
+        if gap_ratio > max_market_gap_ratio:
+            gap_pct = round(gap_ratio * 100, 1)
+            threshold_pct = int(round(max_market_gap_ratio * 100))
+            msg = (
+                f"🚨 [시세-감정가 괴리율 이상치 경고 · Sanity Check 실패] "
+                f"교차 조회 시세({estimated_market_value:,}원)와 법원 감정가({appraisal_price:,}원)의 괴리율이 "
+                f"{gap_pct}%(허용 임계치 ±{threshold_pct}% 초과)입니다. "
+                f"타 단지/타 면적 시세 혼입 또는 단위 변환 오류 가능성이 높으므로 리포트 산출을 차단하고 재검증이 필요합니다."
+            )
+            warnings.append(msg)
+            if should_raise:
+                raise AuctionParsingSanityError(msg)
 
     return (len(warnings) == 0), warnings
 
@@ -721,6 +826,17 @@ def evaluate_and_recommend(
 
     # 조건 0-B: 매각기일 경과 검증 (매각기일 < 오늘 날짜이면 '진행중' 매력 매물 선정에서 자동 제외 및 상태 갱신)
     expiry_info = check_auction_date_expiry(prop, reference_date=reference_date)
+    if not prop.sanity_check_passed:
+        lines.extend(
+            [
+                "> **🚨 [이상치 검증(Sanity Check) 실패 — 리포트 입찰 추천 차단 · 재검증 필수]**",
+                "> 아래 데이터 이상치가 감지되어 입찰가 추천 및 매력도 산출이 자동 차단되었습니다. 법원 매각물건명세서 및 공식 실거래가를 재검증한 후 다시 분석해 주세요.",
+            ]
+        )
+        for sw in prop.sanity_warnings:
+            lines.append(f"> - {sw}")
+        lines.append("")
+
     if expiry_info["is_expired"]:
         if expiry_info["needs_status_sync"]:
             prop.status = expiry_info["recommended_status"]
@@ -751,7 +867,23 @@ def evaluate_and_recommend(
             f"미납 관리비 과다 ({prop.unpaid_mgmt_fee // 10000:,}만원 > 허용기준 {settings.MAX_ACCEPTABLE_UNPAID_MGMT_FEE // 10000:,}만원)"
         )
 
-    # 조건 5: 이상치 검증(Sanity Check) 가드레일 (서울 강남3구·용산구 전용 59㎡ 이상 아파트 감정가 5억 미만 파싱 오류 및 초저가 최저가 차단)
+    # 조건 5: 이상치 검증(Sanity Check) 가드레일 (강남3구/용산 저가 오파싱, 평당가 상한 초과, 검증 시세-감정가 ±40% 괴리 차단)
+    molit_is_real = bool(
+        prop.molit
+        and prop.molit.total_tx_count > 0
+        and "실거래 API 미연동" not in (prop.molit.recent_trend or "")
+        and not (
+            prop.molit.transactions
+            and "감정가기준추정" in (prop.molit.transactions[0].building_name or "")
+        )
+    )
+    naver_is_real = bool(
+        prop.naver_land
+        and prop.naver_land.active_listing_count > 0
+        and prop.naver_land.asking_sale_min > 0
+    )
+    has_verified_market = molit_is_real or naver_is_real
+
     sanity_ok, sanity_warns = validate_property_sanity(
         address=prop.address,
         property_type=prop.property_type,
@@ -761,12 +893,28 @@ def evaluate_and_recommend(
         base_right_info=prop.base_right_info,
         failed_count=prop.failed_count,
         raise_on_error=False,
+        estimated_market_value=estimated_market_value,
+        market_is_verified=has_verified_market,
     )
     prop.sanity_check_passed = sanity_ok
     prop.sanity_warnings = sanity_warns
     if not sanity_ok:
         for sw in sanity_warns:
             rejection_reasons.append(sw)
+        prop.is_attractive = False
+        prop.attractiveness_score = 0
+        prop.recommendation = None
+        prop.rejection_reasons = rejection_reasons
+        logger.warning(
+            "[SANITY_CHECK_FAILED] case_no=%s item_no=%s address=%s appraisal=%s est_market=%s warnings=%s",
+            prop.case_no,
+            prop.item_no,
+            prop.address,
+            prop.appraisal_price,
+            estimated_market_value,
+            sanity_warns,
+        )
+        return prop
 
     # 미납 관리비 잔금·명도 시점(2~3개월) 추가 누적액 및 동절기(11~3월) 난방비 할증 버퍼 반영 (공용부분 75% 기준)
     mgmt_accrual = estimate_unpaid_mgmt_fee_accrual(
@@ -930,6 +1078,17 @@ def evaluate_and_recommend(
     abnormal_info = detect_abnormal_discount_and_resale_risk(prop)
     if abnormal_info["is_abnormal_low_min_bid"]:
         rationale.append(abnormal_info["resale_deposit_warning"])
+    if not prop.sanity_check_passed:
+        lines.extend(
+            [
+                "> **🚨 [이상치 검증(Sanity Check) 실패 — 리포트 입찰 추천 차단 · 재검증 필수]**",
+                "> 아래 데이터 이상치가 감지되어 입찰가 추천 및 매력도 산출이 자동 차단되었습니다. 법원 매각물건명세서 및 공식 실거래가를 재검증한 후 다시 분석해 주세요.",
+            ]
+        )
+        for sw in prop.sanity_warnings:
+            lines.append(f"> - {sw}")
+        lines.append("")
+
     if expiry_info["is_expired"]:
         rationale.insert(0, expiry_info["warning_message"])
     if prop.is_share_auction:
@@ -1433,6 +1592,7 @@ def evaluate_funding_strategies(
     strategies: Optional[Any] = None,
     available_cash: Optional[int] = None,
     reference_date: Optional[date] = None,
+    annual_income: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     특정 경매 매물에 대해 선택된 자금 조달/대출/레버리지 전략별 적용 가능 여부,
@@ -1485,17 +1645,64 @@ def evaluate_funding_strategies(
     zone_label = reg_info["zone_label"]
     district_name = reg_info["district_name"]
 
-    # 전세 브릿지 구간에서 활용 가능한 일반 경락잔금대출 기준 (규제지역 40% / 비규제 70%)
+    # 2026 규제지역 시가 구간별 절대 상한 캡(15억 이하 6억 / 15~25억 4억 / 25억 초과 2억) 및 스트레스 DSR(+3.0%p) 산출
+    price_basis_for_cap = max(market_val, prop.appraisal_price, target_bid)
+    regulated_abs_cap, regulated_cap_label = compute_regulated_mortgage_cap(
+        price_basis=price_basis_for_cap,
+        is_regulated=is_regulated_zone,
+        is_officetel=is_officetel,
+    )
+    stress_dsr_limit = calculate_stress_dsr_loan_limit(annual_income)
+    stress_dsr_info = {
+        "base_rate_pct": round(STRESS_DSR_DEFAULT_BASE_RATE * 100, 2),
+        "stress_addon_pct": round(STRESS_DSR_ADDON_RATE * 100, 2),
+        "applied_stress_rate_pct": round(
+            (STRESS_DSR_DEFAULT_BASE_RATE + STRESS_DSR_ADDON_RATE) * 100, 2
+        ),
+        "maturity_years": STRESS_DSR_DEFAULT_MATURITY_YEARS,
+        "dsr_ratio_pct": int(round(STRESS_DSR_RATIO_1ST * 100)),
+        "annual_income": annual_income,
+        "dsr_loan_limit": stress_dsr_limit,
+        "reference_limits_by_income": {
+            "7천만원": calculate_stress_dsr_loan_limit(70_000_000),
+            "1억원": calculate_stress_dsr_loan_limit(100_000_000),
+            "1.5억원": calculate_stress_dsr_loan_limit(150_000_000),
+        },
+    }
+
+    def _apply_loan_caps(ltv_amount: int, extra_cap: Optional[int] = None) -> int:
+        """min(LTV 계산액, 정책 개별캡, 규제지역 시가 구간 절대캡, 스트레스 DSR 한도)"""
+        candidates = [max(0, int(ltv_amount))]
+        if extra_cap is not None:
+            candidates.append(max(0, int(extra_cap)))
+        if regulated_abs_cap is not None:
+            candidates.append(regulated_abs_cap)
+        if stress_dsr_limit is not None:
+            candidates.append(stress_dsr_limit)
+        return min(candidates)
+
+    cap_note_suffix = (
+        f" · {regulated_cap_label}"
+        if regulated_abs_cap is not None
+        else ""
+    )
+    dsr_note_suffix = (
+        f" · 스트레스 DSR(+{stress_dsr_info['stress_addon_pct']}%p, 연소득 {_fmt_man(annual_income)}) 한도 {_fmt_man(stress_dsr_limit)}"
+        if (annual_income and stress_dsr_limit is not None)
+        else f" · 스트레스 DSR(+{stress_dsr_info['stress_addon_pct']}%p, 적용금리 {stress_dsr_info['applied_stress_rate_pct']}%) 심사 별도"
+    )
+
+    # 전세 브릿지 구간에서 활용 가능한 일반 경락잔금대출 기준 (규제지역 40% + 시가별 절대캡 + 스트레스 DSR / 비규제 70%)
     bridge_ltv_ratio = REGULATED_GENERAL_AUCTION_LTV if (is_regulated_zone and not is_officetel) else NON_REGULATED_GENERAL_AUCTION_1ST_LTV
     bridge_ltv_pct = int(round(bridge_ltv_ratio * 100))
-    bridge_loan_max = (
-        0
-        if (prop.is_share_sale or prop.is_share_auction)
-        else min(
+    if prop.is_share_sale or prop.is_share_auction:
+        bridge_loan_max = 0
+    else:
+        bridge_ltv_raw = min(
             int(round(target_bid * bridge_ltv_ratio, -4)),
             int(round(prop.appraisal_price * bridge_ltv_ratio, -4)),
         )
-    )
+        bridge_loan_max = _apply_loan_caps(bridge_ltv_raw)
     bridge_cash_peak = max(required_bid_deposit, total_required_funds - bridge_loan_max)
 
     is_share = bool(prop.is_share_sale or prop.is_share_auction)
@@ -1632,71 +1839,97 @@ def evaluate_funding_strategies(
         elif key == "first_time_buyer":
             if is_officetel:
                 eligible = False
-                max_financing = int(round(min(target_bid * 0.70, prop.appraisal_price * 0.70), -4))
+                max_financing = _apply_loan_caps(
+                    int(round(min(target_bid * 0.70, prop.appraisal_price * 0.70), -4))
+                )
                 eligibility_status = "⚠️ 제한적 (오피스텔은 주택 생애최초 LTV 특례 제외 · 일반 한도 적용)"
-                sub_note = f"일반 오피스텔 경락/담보 한도(약 70%) 기준 {_fmt_man(max_financing)}"
+                sub_note = f"일반 오피스텔 경락/담보 한도(약 70%) 기준 {_fmt_man(max_financing)}{dsr_note_suffix}"
             else:
                 eligible = True
                 ft_ltv = REGULATED_FIRST_TIME_LTV if is_regulated_zone else NON_REGULATED_FIRST_TIME_LTV
                 ft_ltv_pct = int(round(ft_ltv * 100))
-                max_financing = min(FIRST_TIME_LOAN_CAP_WON, int(round(target_bid * ft_ltv, -4)))
+                ft_ltv_raw = int(round(target_bid * ft_ltv, -4))
+                effective_ft_cap = (
+                    min(FIRST_TIME_LOAN_CAP_WON, regulated_abs_cap)
+                    if regulated_abs_cap is not None
+                    else FIRST_TIME_LOAN_CAP_WON
+                )
+                max_financing = _apply_loan_caps(ft_ltv_raw, extra_cap=FIRST_TIME_LOAN_CAP_WON)
                 eligibility_status = (
-                    f"⚠️ 조건부 가능 ({zone_label} · 세대원 전원 무주택 생애최초 시 LTV {ft_ltv_pct}% · 최대 6억 캡)"
+                    f"⚠️ 조건부 가능 ({zone_label} · 세대원 전원 무주택 생애최초 시 LTV {ft_ltv_pct}% · "
+                    f"최대 {_fmt_man(effective_ft_cap)} 캡)"
                 )
                 if is_regulated_zone:
                     sub_note = (
-                        f"{zone_label}({district_name}) 생애최초 LTV 70% 적용 시 최대 {_fmt_man(max_financing)} "
-                        f"(한도 6억 캡 · 규제지역이므로 비규제 80% 미적용) + 생애최초 취득세 감면(최대 200~300만원). "
+                        f"{zone_label}({district_name}) 생애최초 LTV 70%({ _fmt_man(ft_ltv_raw) }) · "
+                        f"{regulated_cap_label} 적용 시 최대 {_fmt_man(max_financing)}"
+                        f"{dsr_note_suffix} + 생애최초 취득세 감면(최대 200~300만원). "
                         f"단, 과거 주택 소유 이력 존재 시 일반 규제지역 LTV 40% 적용"
                     )
                 else:
                     sub_note = (
                         f"{zone_label}({district_name}) 생애최초 LTV 80% 적용 시 최대 {_fmt_man(max_financing)} "
-                        f"(한도 6억 캡) + 취득세 감면(최대 200~300만원). 단, 과거 주택 매수·처분 이력 존재 시 일반 LTV 적용"
+                        f"(한도 6억 캡{dsr_note_suffix}) + 취득세 감면(최대 200~300만원). 단, 과거 주택 매수·처분 이력 존재 시 일반 LTV 적용"
                     )
                 extra_fields["applied_ltv_pct"] = ft_ltv_pct
+                extra_fields["regulated_loan_cap"] = regulated_abs_cap
+                extra_fields["stress_dsr_limit"] = stress_dsr_limit
             checkpoint = (
                 "세대원 전원이 과거에 분양권·입주권을 포함해 주택을 소유한 이력이 단 한 번도 없어야 성립하며, "
-                "차주 소득 및 스트레스 DSR 한도 내에서 실제 대출 실행 가능 금액을 사전 확인 필수"
+                f"2026년 규제지역 시가 구간별 절대 상한 캡(15억↓ 6억 / 15~25억 4억 / 25억↑ 2억) 및 "
+                f"스트레스 DSR(+{stress_dsr_info['stress_addon_pct']}%p) 한도 내에서 실제 대출 실행 가능 금액을 사전 확인 필수"
             )
 
         elif key == "auction_balance_loan":
             if is_regulated_zone and not is_officetel:
-                # 규제지역(서울 25개 자치구 전역 등 투기과열지구·조정대상지역): 무주택/1주택 처분조건 일반 경락잔금대출 LTV 40% 적용
-                loan_reg_40 = min(
+                # 규제지역(서울 25개 자치구 전역 등 투기과열지구·조정대상지역): 무주택/1주택 처분조건 LTV 40% + 시가별 절대캡 + 스트레스 DSR
+                loan_reg_ltv = min(
                     int(round(target_bid * REGULATED_GENERAL_AUCTION_LTV, -4)),
                     int(round(prop.appraisal_price * REGULATED_GENERAL_AUCTION_LTV, -4)),
                 )
-                max_financing = loan_reg_40
+                loan_reg_capped = _apply_loan_caps(loan_reg_ltv)
+                max_financing = loan_reg_capped
                 extra_fields["applied_ltv_pct"] = 40
+                extra_fields["regulated_loan_cap"] = regulated_abs_cap
+                extra_fields["stress_dsr_limit"] = stress_dsr_limit
                 if prop.has_rights_defect:
                     eligible = False
-                    eligibility_status = f"⚠️ 주의 ({zone_label} LTV 40% 제한 + 선순위 권리하자로 대출 제한 우려)"
+                    eligibility_status = f"⚠️ 주의 ({zone_label} LTV 40% 제한{cap_note_suffix} + 선순위 권리하자로 대출 제한 우려)"
                 else:
                     eligible = True
-                    eligibility_status = f"⚠️ {zone_label} 규제 적용 (무주택·1주택처분조건 LTV 최대 40% 캡 + 스트레스 DSR)"
+                    eligibility_status = (
+                        f"⚠️ {zone_label} 규제 적용 (무주택·1주택처분조건 LTV 최대 40% 캡"
+                        f"{cap_note_suffix} + 스트레스 DSR +3.0%p)"
+                    )
                 sub_note = (
-                    f"{zone_label}({district_name}) 무주택/1주택 처분조건 일반 경락잔금대출 LTV 40% 상한 약 {_fmt_man(loan_reg_40)} "
-                    f"(비규제 70~80% 불가 · 1금융 DSR 40% / 2금융 DSR 50% 심사 필수)"
+                    f"{zone_label}({district_name}) 일반 경락잔금대출 LTV 40%({_fmt_man(loan_reg_ltv)}) · "
+                    f"{regulated_cap_label} 적용 → 실효 상한 약 {_fmt_man(loan_reg_capped)}"
+                    f"{dsr_note_suffix} (비규제 70~80% 불가 · 1금융 DSR 40% / 2금융 DSR 50% 심사 필수)"
                 )
             else:
-                loan_1st = min(
+                loan_1st_raw = min(
                     int(round(target_bid * NON_REGULATED_GENERAL_AUCTION_1ST_LTV, -4)),
                     int(round(prop.appraisal_price * NON_REGULATED_GENERAL_AUCTION_1ST_LTV, -4)),
                 )
-                loan_max = min(
+                loan_max_raw = min(
                     int(round(target_bid * NON_REGULATED_GENERAL_AUCTION_MAX_LTV, -4)),
                     int(round(prop.appraisal_price * 0.75, -4)),
                 )
+                loan_1st = _apply_loan_caps(loan_1st_raw)
+                loan_max = _apply_loan_caps(loan_max_raw)
                 max_financing = loan_max
                 extra_fields["applied_ltv_pct"] = 80
+                extra_fields["stress_dsr_limit"] = stress_dsr_limit
                 if prop.has_rights_defect:
                     eligible = False
                     eligibility_status = f"⚠️ 주의 ({zone_label} · 선순위 인수 권리/하자로 1금융권 경락잔금대출 제한 우려)"
                 else:
                     eligible = True
                     eligibility_status = f"✅ 실행 용이 ({zone_label} · 권리하자 없음 · 소유권이전 동시 근저당)"
-                sub_note = f"{zone_label}({district_name}) 1금융권(70% 기준) 약 {_fmt_man(loan_1st)} ~ 2금융/우대(최대 80% 기준) 약 {_fmt_man(loan_max)}"
+                sub_note = (
+                    f"{zone_label}({district_name}) 1금융권(70% 기준) 약 {_fmt_man(loan_1st)} ~ "
+                    f"2금융/우대(최대 80% 기준) 약 {_fmt_man(loan_max)}{dsr_note_suffix}"
+                )
             resale_dep_note = (
                 f" [🚨 재매각 특별매각조건 보증금 {required_deposit_pct}%({_fmt_man(required_bid_deposit)}, 20~30%: {_fmt_man(bid_deposit_20pct)}~{_fmt_man(bid_deposit_30pct)}) 현금 필수!]"
                 if is_resale_auction
@@ -1716,7 +1949,7 @@ def evaluate_funding_strategies(
             max_financing = effective_jeonse_cap
             bridge_peak_warning = (
                 f"🚨 [명도 전 브릿지 구간 실제 현금 피크 경고] 잔금 납부 시점에는 세입자 전세금을 바로 받을 수 없으므로 "
-                f"{zone_label} 일반 경락잔금대출(LTV {bridge_ltv_pct}% = {_fmt_man(bridge_loan_max)}) 활용 시 "
+                f"{zone_label} 일반 경락잔금대출(LTV {bridge_ltv_pct}%{cap_note_suffix} = {_fmt_man(bridge_loan_max)}) 활용 시 "
                 f"실제 병목 구간에 **약 {_fmt_man(bridge_cash_peak)}**의 단기 현금 유동성이 필요합니다"
             )
             extra_fields.update(
@@ -1762,11 +1995,16 @@ def evaluate_funding_strategies(
                 max_financing = 0
                 eligibility_status = "🚫 불가 (오피스텔은 보금자리론·디딤돌 정책모기지 제외)"
                 sub_note = "오피스텔(준주택)은 HF 보금자리론 및 디딤돌 정책모기지 대상에서 제외됩니다"
-            elif target_bid > 600_000_000 or market_val > 600_000_000:
+            elif (
+                target_bid > POLICY_MORTGAGE_PRICE_CAP_WON
+                or market_val > POLICY_MORTGAGE_PRICE_CAP_WON
+                or prop.appraisal_price > POLICY_MORTGAGE_PRICE_CAP_WON
+            ):
                 eligible = False
                 max_financing = 0
                 eligibility_status = (
-                    f"⚠️ 불가 (낙찰예상가 {_fmt_man(target_bid)} / 추정시세 {_fmt_man(market_val)} > 보금자리론·디딤돌 6억 기준 초과)"
+                    f"⚠️ 불가 (낙찰예상가 {_fmt_man(target_bid)} / 추정시세 {_fmt_man(market_val)} / "
+                    f"감정가 {_fmt_man(prop.appraisal_price)} 중 보금자리론·디딤돌 6억 기준 초과)"
                 )
                 sub_note = (
                     f"보금자리론·일반 디딤돌 주택가격 상한(6억 원) 초과 "
@@ -1786,17 +2024,25 @@ def evaluate_funding_strategies(
         elif key == "short_term_flipping":
             eligible = True
             if is_regulated_zone and not is_officetel:
-                max_financing = min(
+                flip_ltv_raw = min(
                     int(round(target_bid * REGULATED_GENERAL_AUCTION_LTV, -4)),
                     int(round(prop.appraisal_price * REGULATED_GENERAL_AUCTION_LTV, -4)),
                 )
+                max_financing = _apply_loan_caps(flip_ltv_raw)
                 sub_note = (
-                    f"{zone_label}({district_name}) 가계 일반 LTV 40% 한도 약 {_fmt_man(max_financing)} "
-                    "(규제지역 아파트 사업자대출 편법 실행 시 사후점검·회수 리스크 극히 높음 주의)"
+                    f"{zone_label}({district_name}) 가계 일반 LTV 40%{cap_note_suffix} 실효 한도 약 {_fmt_man(max_financing)}"
+                    f"{dsr_note_suffix} (규제지역 아파트 사업자대출 편법 실행 시 사후점검·회수 리스크 극히 높음 주의)"
                 )
             else:
-                max_financing = min(int(round(target_bid * 0.80, -4)), int(round(prop.appraisal_price * 0.75, -4)))
-                sub_note = f"{zone_label}({district_name}) 단기 경락·사업자 레버리지 최대 {_fmt_man(max_financing)} 활용 → 명도 후 시세 급매도"
+                flip_ltv_raw = min(
+                    int(round(target_bid * 0.80, -4)),
+                    int(round(prop.appraisal_price * 0.75, -4)),
+                )
+                max_financing = _apply_loan_caps(flip_ltv_raw)
+                sub_note = (
+                    f"{zone_label}({district_name}) 단기 경락·사업자 레버리지 최대 {_fmt_man(max_financing)} 활용 → "
+                    f"명도 후 시세 급매도{dsr_note_suffix}"
+                )
             expected_profit = rec.expected_net_profit if rec else max(0, market_val - total_required_funds)
             eligibility_status = f"✅ 검토 가능 ({zone_label} · 추정시세 {_fmt_man(market_val)} 대비 예상 안전마진 +{_fmt_man(expected_profit)})"
             checkpoint = (
@@ -1870,6 +2116,11 @@ def evaluate_funding_strategies(
         "resale_deposit_warning": abnormal_discount_info["resale_deposit_warning"],
         "regulation_zone": reg_info,
         "is_regulated_zone": is_regulated_zone,
+        "price_basis_for_cap": price_basis_for_cap,
+        "regulated_loan_cap": regulated_abs_cap,
+        "regulated_loan_cap_label": regulated_cap_label,
+        "stress_dsr_info": stress_dsr_info,
+        "annual_income": annual_income,
         "bridge_loan_ltv_pct": bridge_ltv_pct,
         "bridge_loan_max": bridge_loan_max,
         "bridge_cash_peak": bridge_cash_peak,
@@ -1895,6 +2146,7 @@ def build_ai_discussion_text(
     include_prompt: bool = True,
     strategies: Optional[Any] = None,
     available_cash: Optional[int] = None,
+    annual_income: Optional[int] = None,
 ) -> str:
     """
     추출된 경매 매물의 상세 내용(사건개요, 권리/점유/미납관리비, 6대 부동산 플랫폼 교차 데이터,
@@ -1904,7 +2156,12 @@ def build_ai_discussion_text(
     rec = prop.recommendation
     pyeong = round(prop.exclusive_area_m2 / 3.3058, 1)
     min_bid_ratio = round((prop.min_bid_price / max(prop.appraisal_price, 1)) * 100, 1)
-    liquidity = evaluate_funding_strategies(prop, strategies=strategies, available_cash=available_cash)
+    liquidity = evaluate_funding_strategies(
+        prop,
+        strategies=strategies,
+        available_cash=available_cash,
+        annual_income=annual_income,
+    )
     selected_strats = liquidity["strategies"]
     strat_names_str = (
         ", ".join(s["short_name"] for s in selected_strats)
@@ -1954,6 +2211,17 @@ def build_ai_discussion_text(
         if prop.is_share_auction
         else "전체 매각 (100% 소유권)"
     )
+    if not prop.sanity_check_passed:
+        lines.extend(
+            [
+                "> **🚨 [이상치 검증(Sanity Check) 실패 — 리포트 입찰 추천 차단 · 재검증 필수]**",
+                "> 아래 데이터 이상치가 감지되어 입찰가 추천 및 매력도 산출이 자동 차단되었습니다. 법원 매각물건명세서 및 공식 실거래가를 재검증한 후 다시 분석해 주세요.",
+            ]
+        )
+        for sw in prop.sanity_warnings:
+            lines.append(f"> - {sw}")
+        lines.append("")
+
     if expiry_info["is_expired"]:
         lines.extend(
             [
@@ -2125,6 +2393,16 @@ def build_ai_discussion_text(
         )
         for r in rec.rationale:
             lines.append(f"  - {r}")
+    elif not prop.sanity_check_passed:
+        lines.extend(
+            [
+                "",
+                "## 5. 🚨 이상치 검증(Sanity Check) 실패 — 추천 입찰가 산출 차단",
+                "- **상태**: `SANITY_CHECK_BLOCKED` (데이터 오염/괴리율 이상치 감지로 추천 입찰가 미산출)",
+            ]
+        )
+        for sw in prop.sanity_warnings:
+            lines.append(f"- {sw}")
     elif prop.is_share_sale or prop.is_share_auction:
         orig_area = prop.original_exclusive_area_m2 or prop.exclusive_area_m2
         lines.extend(
@@ -2147,11 +2425,31 @@ def build_ai_discussion_text(
             if liquidity.get("is_resale_auction")
             else "일반 입찰보증금 = 최저매각가의 10%"
         )
+        reg_cap_str = (
+            f" · **2026 시가 구간 절대캡**: {liquidity['regulated_loan_cap_label']}"
+            if liquidity.get("regulated_loan_cap") is not None
+            else ""
+        )
+        dsr_info = liquidity.get("stress_dsr_info") or {}
+        dsr_ref = dsr_info.get("reference_limits_by_income") or {}
+        dsr_line = (
+            f"- **스트레스 DSR(+{dsr_info.get('stress_addon_pct', 3.0)}%p, 적용금리 {dsr_info.get('applied_stress_rate_pct', 7.2)}%, 30년 원리금균등 DSR 40%)**: "
+            + (
+                f"입력 연소득 {_fmt_man(dsr_info['annual_income'])} 기준 한도 **{_fmt_man(dsr_info['dsr_loan_limit'])}** 적용"
+                if dsr_info.get("dsr_loan_limit") is not None
+                else (
+                    f"참고 한도 (연소득 7천만: {_fmt_man(dsr_ref.get('7천만원', 0))} / "
+                    f"1억: {_fmt_man(dsr_ref.get('1억원', 0))} / "
+                    f"1.5억: {_fmt_man(dsr_ref.get('1.5억원', 0))})"
+                )
+            )
+        )
         lines.extend(
             [
                 "",
                 "## 6. 💰 자금 유동성 확인 및 가용 대출·레버리지 전략 분석",
-                f"- **규제지역 기준**: **{reg_info['zone_label']}** ({reg_info['district_name']}) — 생애최초 LTV {int(reg_info['first_time_ltv']*100)}% / 일반 경락잔금대출 LTV {liquidity['bridge_loan_ltv_pct']}%",
+                f"- **규제지역 기준**: **{reg_info['zone_label']}** ({reg_info['district_name']}) — 생애최초 LTV {int(reg_info['first_time_ltv']*100)}% / 일반 경락잔금대출 LTV {liquidity['bridge_loan_ltv_pct']}%{reg_cap_str}",
+                dsr_line,
                 f"- **검토 대상 전략 ({len(selected_strats)}개 선택)**: {', '.join(s['name'] for s in selected_strats)}",
                 f"- **① 입찰 당일 필수 현금 ({dep_label})**: **{_fmt_man(req_dep_amt)}** ({req_dep_amt:,}원)",
             ]

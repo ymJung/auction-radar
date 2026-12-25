@@ -775,6 +775,15 @@ class MolitScraper:
         else:
             avg_p = min_p = max_p = 0
 
+        is_estimated_only = bool(tx_items) and all(
+            "실거래API미연동" in (t.building_name or "") for t in tx_items
+        )
+        trend_label = (
+            "실거래 API 미연동 (감정가 기준 추정치 · 국토부 공식 실거래가 확인 필요)"
+            if is_estimated_only
+            else ("강보합 (최근 3개월 실거래 지지)" if tx_items else "실거래 표본 확인 중")
+        )
+
         return MolitData(
             dong_name=dong_name,
             lawd_cd=lawd_cd,
@@ -783,17 +792,19 @@ class MolitScraper:
             similar_area_avg_price=avg_p,
             min_deal_price=min_p,
             max_deal_price=max_p,
-            recent_trend="강보합 (최근 3개월 실거래 지지)" if tx_items else "실거래 표본 확인 중",
+            recent_trend=trend_label,
             transactions=tx_items[:8],
         )
 
     @staticmethod
     def fetch_openapi_xml(
         lawd_cd: str,
-        deal_ymd: str = "202609",
+        deal_ymd: Optional[str] = None,
         property_type: str = "아파트",
     ) -> str:
-        """국토부 실거래가 OpenAPI 실시간 호출 (API 키가 설정되어 있을 때 실제 응답 반환, 실패 시 빈 XML 반환)"""
+        """국토부 실거래가 OpenAPI 실시간 호출 (최근 3개월 동적 조회, 물건종류별 엔드포인트 분기)"""
+        from datetime import date as _date
+
         api_key = settings.MOLIT_API_KEY
         api_base = settings.MOLIT_API_BASE_URL
         if not api_key or not api_base or len(lawd_cd) < 5:
@@ -806,20 +817,34 @@ class MolitScraper:
         else:
             endpoint = f"{api_base}/RTMSDataSvcAptTrade/getRTMSDataSvcAptTrade"
 
+        if deal_ymd:
+            target_months = [deal_ymd]
+        else:
+            today = _date.today()
+            target_months = []
+            yr, mo = today.year, today.month
+            for _ in range(3):
+                target_months.append(f"{yr:04d}{mo:02d}")
+                mo -= 1
+                if mo == 0:
+                    mo = 12
+                    yr -= 1
+
         try:
             with httpx.Client(headers=DEFAULT_HEADERS, timeout=5.0) as client:
-                resp = client.get(
-                    endpoint,
-                    params={
-                        "serviceKey": api_key,
-                        "LAWD_CD": lawd_cd[:5],
-                        "DEAL_YMD": deal_ymd,
-                        "numOfRows": "100",
-                        "pageNo": "1",
-                    },
-                )
-                if resp.status_code == 200 and "<item>" in resp.text:
-                    return resp.text
+                for ymd in target_months:
+                    resp = client.get(
+                        endpoint,
+                        params={
+                            "serviceKey": api_key,
+                            "LAWD_CD": lawd_cd[:5],
+                            "DEAL_YMD": ymd,
+                            "numOfRows": "100",
+                            "pageNo": "1",
+                        },
+                    )
+                    if resp.status_code == 200 and "<item>" in resp.text:
+                        return resp.text
         except Exception:
             pass
         return "<response><body><items></items></body></response>"

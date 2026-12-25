@@ -976,11 +976,16 @@ def _extract_all_money_candidates(text: str, keywords: Tuple[str, ...]) -> List[
     return candidates
 
 
-def _parse_korean_money_from_text(text: str, keyword: str, default_val: int) -> int:
+def _parse_korean_money_from_text(
+    text: str,
+    keyword: str,
+    default_val: int,
+    anchor_case_no: str = "",
+) -> int:
     """
     텍스트에서 '감정가 11억 8,000만원', '감정가 1,180,000,000원', '최저가 9억 4,400만원' 등의 금액을 원 단위로 추출.
-    차액('감정가와 최저가의 차이는 2억3600만원')이나 입찰보증금(10%/20%)이 오매칭되지 않도록 필터링하고,
-    다수 등장 시 최빈값(Mode)을 반환합니다.
+    - anchor_case_no가 주어지고 텍스트 내에 존재하면 해당 사건번호 주변(±300자) 윈도우를 최우선으로 추출합니다.
+    - 동점 빈도일 때 큰 금액을 무조건 선택하던 버그를 제거하고, 먼저 등장한(사건번호에 가장 근접한) 금액을 우선 채택합니다.
     """
     if keyword in ("감정가", "감정평가액"):
         kws = ("감정평가액", "감정가격", "감정가", "감정평가")
@@ -991,12 +996,36 @@ def _parse_korean_money_from_text(text: str, keyword: str, default_val: int) -> 
     else:
         kws = (keyword,)
 
-    candidates = _extract_all_money_candidates(text, kws)
+    candidates: List[int] = []
+    if anchor_case_no and anchor_case_no in text:
+        forward_windows: List[str] = []
+        same_seg_windows: List[str] = []
+        for m in re.finditer(re.escape(anchor_case_no), text):
+            # 1순위: 사건번호 직후 동일 세그먼트('|' 경계 내 +300자)
+            after_chunk = text[m.start() : min(len(text), m.end() + 300)].split("|")[0]
+            forward_windows.append(after_chunk)
+            # 2순위: 사건번호가 포함된 동일 세그먼트('|' 경계 내 앞뒤)
+            seg_start = text.rfind("|", 0, m.start())
+            seg_start = seg_start + 1 if seg_start >= 0 else max(0, m.start() - 120)
+            seg_end = text.find("|", m.end())
+            seg_end = seg_end if seg_end >= 0 else min(len(text), m.end() + 300)
+            same_seg_windows.append(text[seg_start:seg_end])
+        candidates = _extract_all_money_candidates(" ".join(forward_windows), kws)
+        if not candidates:
+            candidates = _extract_all_money_candidates(" ".join(same_seg_windows), kws)
+
+    if not candidates:
+        candidates = _extract_all_money_candidates(text, kws)
     if not candidates:
         return default_val
 
     counts = Counter(candidates)
-    best_val, _ = max(counts.items(), key=lambda kv: (kv[1], kv[0]))
+    first_pos: Dict[int, int] = {}
+    for idx, val in enumerate(candidates):
+        if val not in first_pos:
+            first_pos[val] = idx
+
+    best_val, _ = max(counts.items(), key=lambda kv: (kv[1], -first_pos[kv[0]]))
     return best_val
 
 
@@ -1417,15 +1446,20 @@ def _filter_snippets_for_item(
     # 문장/세그먼트 단위로 분리
     segments = re.split(r"(?=20\d{2}\s*타경\s*\d+)|(?<=니다\.)\s+|(?<=요\.)\s+|\s*\|\s*", combined_snippets)
 
-    # 1) 다른 사건번호(예: 2025타경42920, 2023타경3495 등)에 대한 세그먼트 배제
-    case_matched_segments: List[str] = []
+    # 1) 다른 사건번호 세그먼트 및 사건번호 없는 무관한 광고/블로그 세그먼트 배제
+    direct_case_segments: List[str] = []
+    untagged_segments: List[str] = []
     for seg in segments:
         cases_in_seg = [normalize_case_no(m.group(0)) for m in re.finditer(r"20\d{2}\s*타경\s*\d+", seg)]
-        if cases_in_seg and norm_case not in cases_in_seg:
-            continue
-        case_matched_segments.append(seg)
-    if case_matched_segments:
-        segments = case_matched_segments
+        if cases_in_seg:
+            if norm_case in cases_in_seg:
+                direct_case_segments.append(seg)
+        else:
+            untagged_segments.append(seg)
+    if direct_case_segments:
+        segments = direct_case_segments
+    elif untagged_segments:
+        segments = untagged_segments
 
     # 2) 수도권(서울/경기/인천) 주거용 세그먼트가 존재하면 타 지방(포항/춘천/울산/충남/충북/보령/청주) 및 비주거(근린시설/공장/임야/대지/농지) 동명이인 사건 배제
     has_capital_res = any(
@@ -1533,9 +1567,33 @@ def analyze_case_on_demand(
                 matched_hist = h
                 break
 
-    # 3) 실시간 네이버 경매 검색 스니펫 수집 (시드/히스토리에 없을 때)
+    # 3-A) 대법원 법원경매정보 공식 물건상세 API(PGJ15B) 최우선 조회 (더미 폴백/블로그 광고 오염 원천 차단)
+    official_detail: Optional[Dict[str, object]] = None
+    has_manual_source = bool(overrides.get("auction_snippets") or overrides.get("address"))
+    if not matched_prop and not matched_hist and not has_manual_source and settings.COURTAUCTION_BASE_URL:
+        try:
+            from collector.sources.courtauction import fetch_courtauction_item_detail
+
+            official_detail = fetch_courtauction_item_detail(
+                case_no=norm_case,
+                item_no=explicit_item_no or 1,
+                court_code=str(overrides.get("court_code") or ""),
+                court_name=str(overrides.get("court_name") or ""),
+                address=str(overrides.get("address") or ""),
+                search_all_capital_courts=True,
+            )
+        except Exception:
+            official_detail = None
+
+    # 3-B) 공식 API 미조회(종결 사건 또는 오프라인 테스트) 시에만 네이버 검색 스니펫 보조 수집
     combined_snippets = str(overrides.get("auction_snippets") or "")
-    if not combined_snippets and not matched_prop and not matched_hist and settings.NAVER_SEARCH_BASE_URL:
+    if (
+        not official_detail
+        and not combined_snippets
+        and not matched_prop
+        and not matched_hist
+        and settings.NAVER_SEARCH_BASE_URL
+    ):
         try:
             search_url = f"{settings.NAVER_SEARCH_BASE_URL}?query={norm_case}+경매+감정가+최저가+권리분석"
             with httpx.Client(headers=DEFAULT_HEADERS, timeout=6.0, follow_redirects=True) as client:
@@ -1550,21 +1608,55 @@ def analyze_case_on_demand(
         combined_snippets, norm_case, explicit_item_no
     )
 
-    # 사건번호 기반 결정론적 시드 (검색 스니펫 미검출 시 사건번호마다 현실적인 지역·가격 프로필 부여)
-    case_hash = int(hashlib.md5(norm_case.encode("utf-8")).hexdigest()[:8], 16)
-    fallback_profiles = [
-        ("서울중앙지방법원", "서울특별시 관악구 봉천동 1717 관악푸르지오", "봉천동", "11620", "아파트", 84.2, 920_000_000, 736_000_000, 1, "2004-08-30", 24, False),
-        ("서울서부지방법원", "서울특별시 마포구 아현동 730 마포래미안푸르지오", "아현동", "11440", "아파트", 59.9, 1_150_000_000, 920_000_000, 1, "2014-09-25", 30, False),
-        ("서울남부지방법원", "서울특별시 영등포구 신길동 340-12 신길센트럴빌", "신길동", "11560", "다세대(빌라)", 42.5, 410_000_000, 262_400_000, 2, "2017-06-15", 5, True),
-        ("서울동부지방법원", "서울특별시 성동구 행당동 346 행당한진타운", "행당동", "11200", "아파트", 59.8, 980_000_000, 784_000_000, 1, "2000-11-18", 25, False),
-        ("서울북부지방법원", "서울특별시 노원구 상계동 721 상계주공", "상계동", "11350", "아파트", 58.0, 590_000_000, 472_000_000, 1, "1988-10-20", 15, True),
-        ("인천지방법원 부천지원", "경기도 부천시 원미구 중동 1140 미리내마을", "중동", "41190", "아파트", 59.9, 530_000_000, 371_000_000, 1, "1995-05-12", 20, False),
-        ("수원지방법원 성남지원", "경기도 성남시 분당구 정자동 120 정자아이파크", "정자동", "41135", "오피스텔", 38.4, 340_000_000, 238_000_000, 1, "2016-04-10", 18, False),
-    ]
-    fb = fallback_profiles[case_hash % len(fallback_profiles)]
+    official_lawd_cd = ""
+    official_bjdong_cd = ""
+    official_dong_name = ""
+    official_base_right_raw = ""
+    official_remarks = ""
+    official_complex_name = ""
 
-    # 기준값 결정 (우선순위: 사용자 overrides > 시드 매물 > 과거 히스토리 > 웹 스니펫 파싱 > 사건번호 프로필)
-    if matched_prop:
+    # 기준값 결정 (우선순위: 사용자 overrides > 대법원 공식 PGJ15B > 시드 매물 > 과거 히스토리 > 웹 스니펫 파싱)
+    # 주의: MD5 해시 기반 가짜 더미 프로필(행당한진타운 등) 폴백은 원천 제거됨
+    if official_detail:
+        base_court = str(official_detail.get("court_name") or "서울중앙지방법원")
+        base_addr = str(official_detail.get("address") or "")
+        base_type = str(official_detail.get("property_type") or "아파트")
+        base_area = float(official_detail.get("exclusive_area_m2") or 0.0) or 59.0
+        base_land_share = float(official_detail.get("land_share_m2") or 0.0) or round(base_area * 0.45, 2)
+        base_appraisal = int(official_detail.get("appraisal_price") or 0)
+        base_min_bid = int(official_detail.get("min_bid_price") or 0)
+        base_bid_deposit = int(round(base_min_bid * 0.10, -4)) if base_min_bid > 0 else 0
+        base_failed = int(official_detail.get("failed_count") or 0)
+        base_auction_date = str(official_detail.get("auction_date") or "")
+        base_approval = str(official_detail.get("approval_date") or "2010-06-15")
+        base_floors = int(official_detail.get("total_floors") or 0)
+        official_lawd_cd = str(official_detail.get("lawd_cd") or "")
+        official_bjdong_cd = str(official_detail.get("bjdong_cd") or "")
+        official_dong_name = str(official_detail.get("dong_name") or "")
+        official_base_right_raw = str(official_detail.get("base_right_raw") or "")
+        official_remarks = str(official_detail.get("remarks") or "")
+        official_complex_name = str(official_detail.get("complex_name") or "")
+        assumed_note_off = str(official_detail.get("assumed_rights_note") or "")
+        eval_summary_off = str(official_detail.get("evaluation_summary") or "")
+        combined_snippets = " ".join(
+            p for p in (official_remarks, official_base_right_raw, assumed_note_off, eval_summary_off) if p
+        )
+        filtered_snippets = combined_snippets
+        base_redev = any(
+            k in combined_snippets for k in ("재개발", "신속통합기획", "모아타운", "정비구역")
+        )
+        base_defect = bool(official_detail.get("is_share_sale")) or bool(assumed_note_off) or any(
+            k in official_remarks
+            for k in ("선순위 임차인", "보증금 인수", "유치권 성립", "선순위 가처분", "선순위 가등기", "법정지상권")
+        )
+        base_tenant = any(
+            k in f"{official_remarks} {assumed_note_off}"
+            for k in ("선순위임차인", "선순위 임차인", "보증금 인수", "대항력 있는 임차인", "임차권등기")
+        )
+        base_occupant = "임차인" if base_tenant else "소유자"
+        base_mgmt_fee = 0
+        resolved_item_no = int(official_detail.get("item_no") or explicit_item_no or 1)
+    elif matched_prop:
         base_court = matched_prop.court_name
         base_addr = matched_prop.address
         base_type = matched_prop.property_type
@@ -1604,19 +1696,30 @@ def analyze_case_on_demand(
         base_mgmt_fee = matched_hist.unpaid_mgmt_fee
         resolved_item_no = explicit_item_no or matched_hist.item_no
     else:
-        base_court = _extract_court_name_from_snippets(
-            filtered_snippets or combined_snippets, fb[0]
-        )
+        snippet_src = filtered_snippets or combined_snippets
+        base_court = _extract_court_name_from_snippets(snippet_src, "서울중앙지방법원")
 
         addr_match = re.search(
-            r"((?:서울특별시|서울|경기도|경기|인천광역시|인천|부산광역시|부산|대구|대전|광주|울산|세종)\s+[가-힣]{2,6}(?:구|시|군)\s+[가-힣0-9\s\-]{2,35}?(?:동|로|길|읍|면)\s*[0-9\-]+(?:\s*[가-힣A-Za-z0-9\s\-]+?(?:호|층|아파트|빌라|오피스텔|맨션|타운|파크|자이|아이파크|래미안|푸르지오|힐스테이트|캐슬))?)",
-            filtered_snippets or combined_snippets,
+            r"((?:서울특별시|서울시|서울|경기도|경기|인천광역시|인천|부산광역시|부산|대구|대전|광주|울산|세종)\s+[가-힣]{2,6}(?:구|시|군)\s+[가-힣0-9\s\-]{2,35}?(?:동|로|길|읍|면)\s*[0-9\-]+(?:\s*[가-힣A-Za-z0-9\s\-]+?(?:호|층|아파트|빌라|오피스텔|맨션|타운|파크|자이|아이파크|래미안|푸르지오|힐스테이트|캐슬))?)",
+            snippet_src,
         )
-        base_addr = (
-            clean_scraped_address(addr_match.group(1))
-            if addr_match
-            else f"{fb[1]} ({norm_case})"
-        )
+        if addr_match:
+            base_addr = clean_scraped_address(addr_match.group(1))
+        else:
+            # 시·도 접두사가 생략된 서울 자치구 주소 보조 인식 (예: '송파구 가락동 159-8')
+            m_gu_addr = re.search(
+                r"((?:강남구|서초구|송파구|강동구|광진구|성동구|용산구|마포구|서대문구|은평구|종로구|성북구|동대문구|중랑구|노원구|도봉구|강북구|양천구|구로구|금천구|영등포구|동작구|관악구)\s+[가-힣]{1,6}(?:동|로|길)\s*[0-9\-]+)",
+                snippet_src,
+            )
+            if m_gu_addr:
+                base_addr = clean_scraped_address(f"서울특별시 {m_gu_addr.group(1)}")
+            elif overrides.get("address"):
+                base_addr = clean_scraped_address(str(overrides["address"]))
+            else:
+                raise ValueError(
+                    f"사건번호({norm_case})의 대법원 공식 정보 및 소재지를 확인할 수 없습니다. "
+                    "더미 매물 혼입을 방지하기 위해 분석을 중단했습니다. 정확한 사건번호·관할법원 또는 소재지를 입력해 주세요."
+                )
 
         base_area = CourtAuctionParser.extract_original_exclusive_area_m2(
             text=filtered_snippets,
@@ -1624,7 +1727,7 @@ def analyze_case_on_demand(
         )
         if base_area <= 0:
             area_match = re.search(r"(\d{2,3}\.\d{1,2})\s*(?:㎡|m2)", filtered_snippets)
-            base_area = float(area_match.group(1)) if area_match else fb[5]
+            base_area = float(area_match.group(1)) if area_match else 59.0
 
         land_match = re.search(
             r"대지권(?:면적)?[^\d]{0,10}(\d{1,3}(?:\.\d{1,2})?)\s*(?:㎡|m2)",
@@ -1644,14 +1747,14 @@ def analyze_case_on_demand(
             + cleaned_snippets.count("빌라")
             + cleaned_snippets.count("연립")
         )
-        if "아파트" in base_addr or (apt_cnt >= off_cnt and apt_cnt > 0):
+        if "아파트" in base_addr or (apt_cnt >= off_cnt and apt_cnt > 0 and apt_cnt >= villa_cnt):
             initial_guess = "아파트"
         elif villa_cnt > apt_cnt and villa_cnt >= off_cnt:
             initial_guess = "다세대(빌라)"
         elif off_cnt > apt_cnt:
             initial_guess = "오피스텔"
         else:
-            initial_guess = fb[4]
+            initial_guess = "아파트"
 
         base_type, _ = NaverLandScraper.verify_property_type(
             address=base_addr,
@@ -1675,11 +1778,14 @@ def analyze_case_on_demand(
             if round_nums:
                 explicit_failed = max(round_nums) - 1
 
-        raw_appraisal = _parse_korean_money_from_text(filtered_snippets, "감정가", fb[6])
+        raw_appraisal = _parse_korean_money_from_text(
+            filtered_snippets, "감정가", 0, anchor_case_no=norm_case
+        )
         raw_min_bid = _parse_korean_money_from_text(
             filtered_snippets,
             "최저가",
-            fb[7] if raw_appraisal == fb[6] else int(round(raw_appraisal * 0.8, -5)),
+            int(round(raw_appraisal * 0.8, -5)) if raw_appraisal > 0 else 0,
+            anchor_case_no=norm_case,
         )
         if (
             raw_appraisal > 0
@@ -1689,7 +1795,7 @@ def analyze_case_on_demand(
         ):
             min_candidates = _extract_all_money_candidates(
                 filtered_snippets,
-                ["최저가", "최저매각가격", "최저매각가", "최저입찰가", "2차", "3차", "유찰"],
+                ("최저가", "최저매각가격", "최저매각가", "최저입찰가", "2차", "3차", "유찰"),
             )
             valid_lower = [
                 c
@@ -1699,7 +1805,9 @@ def analyze_case_on_demand(
             if valid_lower:
                 raw_min_bid = min(valid_lower)
 
-        raw_deposit = _parse_korean_money_from_text(filtered_snippets, "보증금", 0)
+        raw_deposit = _parse_korean_money_from_text(
+            filtered_snippets, "보증금", 0, anchor_case_no=norm_case
+        )
 
         validated = CourtAuctionParser.validate_appraisal_and_min_bid(
             appraisal_price=raw_appraisal,
@@ -1716,9 +1824,8 @@ def analyze_case_on_demand(
             filtered_snippets or combined_snippets, "2026-11-05"
         )
 
-        # 건축물 총층수 하드코딩(25층 등) 제거: 스니펫이나 단지 사전에서 추출된 실제 층수만 사용
         extracted_floors = BdsPlanetScraper.extract_total_floors_from_text(filtered_snippets)
-        base_approval = fb[9] if not addr_match else "2004-06-15"
+        base_approval = "2010-06-15"
         base_floors = extracted_floors
         base_redev = any(
             k in filtered_snippets for k in ("재개발", "신속통합기획", "모아타운", "정비구역")
@@ -1741,14 +1848,20 @@ def analyze_case_on_demand(
         base_occupant = "임차인" if base_tenant else "소유자"
         base_mgmt_fee = 600_000
 
-    # 사용자 overrides 반영 (사용자가 직접 property_type을 지정한 경우가 아니면 네이버부동산·단지 정보로 재검증)
+    # 사용자 overrides 반영 (대법원 공식 용도코드가 확인되었거나 사용자가 지정한 경우 임의 오분류 방지)
     court_name = str(overrides.get("court_name") or base_court).strip()
-    court_code = str(overrides.get("court_code") or resolve_court_code(court_name)).strip()
+    court_code = str(
+        overrides.get("court_code")
+        or (official_detail.get("court_code") if official_detail else "")
+        or resolve_court_code(court_name)
+    ).strip()
     address = clean_scraped_address(str(overrides.get("address") or base_addr).strip())
     exclusive_area = float(overrides.get("exclusive_area_m2") or base_area)
-    user_locked_type = bool(overrides.get("property_type"))
-    if user_locked_type:
+    user_locked_type = bool(overrides.get("property_type")) or bool(official_detail)
+    if overrides.get("property_type"):
         prop_type = str(overrides["property_type"]).strip()
+    elif official_detail:
+        prop_type = base_type
     else:
         prop_type, _ = NaverLandScraper.verify_property_type(
             address=address,
@@ -1906,19 +2019,27 @@ def analyze_case_on_demand(
         f"</div>"
     )
 
-    # 시도 + 시군구 + 법정동 전체 문자열 기반 법정동코드(LAWD_CD 5자리 및 10자리) 정확 매핑
-    lawd_cd, bjdong_cd, dong_name = resolve_lawd_cd(address, fallback_dong=fb[2])
+    # 시도 + 시군구 + 법정동 전체 문자열 기반 법정동코드(LAWD_CD 5자리 및 10자리) 정확 매핑 (대법원 공식 코드 최우선)
+    resolved_lawd, resolved_bjdong, resolved_dong = resolve_lawd_cd(
+        address, fallback_dong=official_dong_name
+    )
+    lawd_cd = official_lawd_cd or resolved_lawd
+    bjdong_cd = official_bjdong_cd or resolved_bjdong
+    dong_name = official_dong_name or resolved_dong
     is_seoul_addr = "서울" in address
 
-    # 이상치 검증(Sanity Check): 감정가가 비정상 오파싱(예: 강남3구 아파트 < 5억)된 경우 가짜 실거래가 역산 차단
+    # 이상치 검증(Sanity Check): 감정가가 비정상 오파싱(하한/상한 평당가 이상)된 경우 가짜 실거래가 역산 차단
     passed_sanity, _ = validate_property_sanity(
         address=address,
         property_type=prop_type,
         exclusive_area_m2=exclusive_area,
         appraisal_price=appraisal_price,
         min_bid_price=min_bid_price,
+        failed_count=failed_count,
     )
-    snippet_market = _parse_korean_money_from_text(filtered_snippets, "시세", 0)
+    snippet_market = _parse_korean_money_from_text(
+        filtered_snippets, "시세", 0, anchor_case_no=norm_case
+    )
     if overrides.get("estimated_market_value"):
         est_market = int(overrides["estimated_market_value"])
     elif matched_prop and matched_prop.recommendation and not overrides.get("appraisal_price"):
@@ -1945,10 +2066,16 @@ def analyze_case_on_demand(
         )
     else:
         case_item_label = format_case_with_item(norm_case, resolved_item_no)
+        asil_src_note = (
+            f"대법원 공식 물건상세(PGJ15B) 수집 완료"
+            + (f" · 비고: {official_remarks[:180]}" if official_remarks else "")
+            if official_detail
+            else f"아실 [{case_item_label}] 경매 권리·입지 교차 분석"
+        )
         asil_html = (
             f"<div><span class='zone-name'>해당없음 ({dong_name} 일반주거권역)</span>"
             f"<span class='zone-stage'>일반주거지역</span>"
-            f"<p class='asil-summary'>아실 [{case_item_label}] 경매 권리·입지 및 인근 실거래 교차 분석 완료</p></div>"
+            f"<p class='asil-summary'>{asil_src_note}</p></div>"
         )
 
     official_price = int(
@@ -1958,24 +2085,29 @@ def analyze_case_on_demand(
     )
     assumed_common_man = int(round(unpaid_mgmt_fee * 0.75, -4)) // 10_000
 
-    # 국토부 실거래 OpenAPI 실시간 조회 시도 (API 키 설정 및 해당 법정동 실거래 존재 시 실제 XML 사용, 단 이상치 실패 시 더미 생성 차단)
+    # 국토부 실거래 OpenAPI 실시간 조회 시도 (물건종류별 엔드포인트 분기 · 최근 3개월 동적 조회)
     live_molit_xml = (
-        MolitScraper.fetch_openapi_xml(lawd_cd=lawd_cd)
+        MolitScraper.fetch_openapi_xml(lawd_cd=lawd_cd, property_type=prop_type)
         if not overrides.get("appraisal_price")
         else None
     )
-    if live_molit_xml and dong_name and dong_name in live_molit_xml:
+    has_live_molit = bool(live_molit_xml and dong_name and dong_name in live_molit_xml)
+    if has_live_molit:
         molit_xml_to_use = live_molit_xml
     elif est_market > 0 and passed_sanity:
         molit_xml_to_use = f"""
             <response><body><items>
-                <item><법정동>{dong_name}</법정동><아파트>{dong_name} 기준단지</아파트><전용면적>{exclusive_area}</전용면적><층>9</층><거래금액>{est_market // 10000:,}</거래금액><년>2026</년><월>9</월><일>18</일></item>
-                <item><법정동>{dong_name}</법정동><아파트>{dong_name} 인근단지</아파트><전용면적>{exclusive_area}</전용면적><층>6</층><거래금액>{int(round(est_market * 0.97, -5)) // 10000:,}</거래금액><년>2026</년><월>8</월><일>24</일></item>
-                <item><법정동>{dong_name}</법정동><아파트>{dong_name} 우량단지</아파트><전용면적>{exclusive_area}</전용면적><층>12</층><거래금액>{int(round(est_market * 1.02, -5)) // 10000:,}</거래금액><년>2026</년><월>9</월><일>05</일></item>
+                <item><법정동>{dong_name}</법정동><아파트>{dong_name} 감정가기준추정(실거래API미연동)</아파트><전용면적>{exclusive_area}</전용면적><층>1</층><거래금액>{est_market // 10000:,}</거래금액><년>2026</년><월>12</월><일>01</일></item>
             </items></body></response>
         """
     else:
         molit_xml_to_use = "<response><body><items></items></body></response>"
+
+    if official_base_right_raw and not is_share_auction:
+        base_right = (
+            f"대법원 공식 말소기준권리: {official_base_right_raw}"
+            + (f" | 비고: {official_remarks[:220]}" if official_remarks else " (등기부·매각물건명세서 최종 확인)")
+        )
 
     raw_dynamic = {
         "court_code": court_code,
@@ -2004,19 +2136,23 @@ def analyze_case_on_demand(
         "share_sale_reason": share_ratio_note,
         "share_sale_snippet": share_sale_snippet,
         "original_exclusive_area_m2": original_exclusive_area,
-        "remarks": str(overrides.get("remarks") or ""),
+        "remarks": str(overrides.get("remarks") or official_remarks or ""),
         "case_summary": str(overrides.get("case_summary") or ""),
         "item_list_text": str(overrides.get("item_list_text") or ""),
         "unpaid_mgmt_note": f"미납 관리비 총 {mgmt_man:,}만원 ({unpaid_mgmt_months}개월분, 공용부분 인수 추산액 약 {assumed_common_man:,}만원 입찰가에서 선제 차감)",
         "disco_payload": {
-            "nearby_sales": (
-                [
-                    {"date": "2026-09", "name": f"{dong_name} 동일평형 실매각", "area_m2": exclusive_area, "price": est_market, "distance_m": 55},
-                    {"date": "2026-08", "name": f"{dong_name} 인근 유사매물", "area_m2": exclusive_area, "price": int(round(est_market * 0.98, -5)), "distance_m": 110},
-                ]
+            "nearby_sold_price_avg": est_market if (est_market > 0 and passed_sanity) else 0,
+            "recent_sold_case": (
+                f"{dong_name} 감정가 기준 추정 ({exclusive_area}㎡ · 디스코 실조회 미연동)"
                 if (est_market > 0 and passed_sanity)
-                else []
-            )
+                else "이상치 감지로 시세 추정 중단"
+            ),
+            "price_per_pyeong": (
+                int(est_market / max(exclusive_area / 3.3058, 1.0))
+                if (est_market > 0 and passed_sanity)
+                else 0
+            ),
+            "distance_m": 150,
         },
         "molit_xml": molit_xml_to_use,
         "dong_name": dong_name,
@@ -2034,7 +2170,11 @@ def analyze_case_on_demand(
         "naver_complex": (
             matched_prop.naver_land.complex_or_area_name
             if matched_prop and not overrides.get("address")
-            else f"{dong_name} ({prop_type} {exclusive_area}㎡ 인근 호가)"
+            else (
+                official_complex_name
+                if official_complex_name
+                else f"{dong_name} ({prop_type} {exclusive_area}㎡ 인근 참고)"
+            )
         ),
         "naver_sales": (
             [matched_prop.naver_land.asking_sale_min, matched_prop.naver_land.asking_sale_avg]

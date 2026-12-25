@@ -280,9 +280,10 @@ def test_helio_city_fact_check_fixes_building_age_ltv50_jeonse_cap_and_tax():
     # 신생아특례: 9억 초과로 불가(0원)
     assert strat_map["newborn_special"]["eligible"] is False
     assert strat_map["newborn_special"]["max_financing"] == 0
-    # 생애최초: 최대 6억 캡
-    assert strat_map["first_time_buyer"]["max_financing"] == 600_000_000
-    # 경락잔금대출: 규제지역 LTV 40% 캡 (기존 70~80% 과대산정 방지)
+    # 생애최초: 2026 규제지역 시가 구간별 절대 상한 캡 적용 (25억 초과 → 최대 2억 캡)
+    assert strat_map["first_time_buyer"]["max_financing"] == 200_000_000
+    # 경락잔금대출: 규제지역 LTV 40% + 시가 25억 초과 절대 상한 2억 캡 적용
+    assert strat_map["auction_balance_loan"]["max_financing"] == 200_000_000
     assert strat_map["auction_balance_loan"]["max_financing"] <= int(liq["target_bid"] * 0.40)
     # 전세레버리지: 보증보험 126%(23.52억)가 아닌 시장 전세호가(18.809억) 캡 적용
     assert strat_map["jeonse_126_leverage"]["max_financing"] < 2_000_000_000

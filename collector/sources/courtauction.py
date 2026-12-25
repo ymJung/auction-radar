@@ -16,7 +16,43 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from shared.config import settings
-from shared.auction_utils import normalize_case_no, resolve_court_code
+from shared.auction_utils import (
+    analyze_share_sale,
+    clean_scraped_address,
+    extract_original_exclusive_area_m2,
+    normalize_case_no,
+    resolve_court_code,
+)
+
+# 서울·수도권 주요 지방법원·지원 공식 코드 탐색 우선순위 (법원명 미지정 단건 조회용)
+CAPITAL_COURT_SEARCH_ORDER: tuple[str, ...] = (
+    "B000210",  # 서울중앙
+    "B000211",  # 서울동부
+    "B000212",  # 서울남부
+    "B000213",  # 서울북부
+    "B000215",  # 서울서부
+    "B000250",  # 수원
+    "B000251",  # 성남
+    "B000254",  # 안양
+    "B250826",  # 안산
+    "B000253",  # 평택
+    "B000252",  # 여주
+    "B000214",  # 의정부
+    "B214807",  # 고양
+    "B214804",  # 남양주
+    "B000240",  # 인천
+    "B000241",  # 부천
+)
+
+SCL_USAGE_CODE_TO_TYPE: Dict[str, str] = {
+    "20104": "아파트",
+    "20110": "오피스텔",
+    "20106": "다세대(빌라)",
+    "20105": "다세대(빌라)",
+    "20101": "단독주택",
+    "20102": "단독주택",
+    "20103": "근린주택",
+}
 
 logger = logging.getLogger(__name__)
 
@@ -340,6 +376,291 @@ def fetch_courtauction_live_status(
             "failed_count": len(failed_rows),
             "last_failed_date": last_failed_ymd,
             "outcome_note": f"대법원 공식 조회 확인: 최근 기일({latest_past_ymd or '-'}) 이후 현재 신규 공고 미지정",
+        }
+    finally:
+        if own_client:
+            client.close()
+
+
+def _extract_official_approval_and_floors(
+    bld_detail_all: Any,
+    eval_points: Any,
+) -> tuple[str, int]:
+    """PGJ15B 건물내역(bldSdtrDtlLstAll) 및 감정평가요항표(aeeWevlMnpntLst)에서 사용승인일·총층수를 추출합니다."""
+    texts: List[str] = []
+    if isinstance(bld_detail_all, list):
+        for grp in bld_detail_all:
+            if isinstance(grp, list):
+                for row in grp:
+                    if isinstance(row, dict) and row.get("bldSdtrDtlDts"):
+                        texts.append(str(row["bldSdtrDtlDts"]))
+            elif isinstance(grp, dict) and grp.get("bldSdtrDtlDts"):
+                texts.append(str(grp["bldSdtrDtlDts"]))
+    if isinstance(eval_points, list):
+        for row in eval_points:
+            if isinstance(row, dict) and row.get("aeeWevlMnpntCtt"):
+                texts.append(str(row["aeeWevlMnpntCtt"]))
+    combined = "\n".join(texts)
+
+    total_floors = 0
+    m_fl = re.search(r"(?:평지붕|경사지붕|지상|총)?\s*(\d{1,2})\s*층\s*(?:다세대|연립|아파트|오피스텔|근린|주택|건물|중)", combined)
+    if m_fl:
+        fl = int(m_fl.group(1))
+        if 1 <= fl <= 80:
+            total_floors = fl
+    if total_floors == 0:
+        m_fl2 = re.search(r"(?:지상|총\s*층수|총)\s*(\d{1,2})\s*층", combined)
+        if m_fl2:
+            fl = int(m_fl2.group(1))
+            if 1 <= fl <= 80:
+                total_floors = fl
+
+    approval_date = ""
+    m_app = re.search(
+        r"(19[789]\d|20[012]\d)\s*[년\.\-/]\s*(\d{1,2})\s*[월\.\-/]\s*(\d{1,2})?\s*일?\s*(?:사용승인|준공|보존등기)",
+        combined,
+    )
+    if not m_app:
+        m_app = re.search(
+            r"(?:사용승인일?|준공일?|사용승인\s*일자)[^\d]{0,12}(19[789]\d|20[012]\d)\s*[년\.\-/]\s*(\d{1,2})(?:\s*[월\.\-/]\s*(\d{1,2}))?",
+            combined,
+        )
+    if m_app:
+        yr = int(m_app.group(1))
+        mo = int(m_app.group(2)) if m_app.group(2) and 1 <= int(m_app.group(2)) <= 12 else 6
+        dy = int(m_app.group(3)) if m_app.group(3) and 1 <= int(m_app.group(3)) <= 31 else 15
+        if 1965 <= yr <= 2026:
+            approval_date = f"{yr:04d}-{mo:02d}-{dy:02d}"
+
+    return approval_date, total_floors
+
+
+def fetch_courtauction_item_detail(
+    case_no: str,
+    item_no: int = 1,
+    court_code: str = "",
+    court_name: str = "",
+    address: str = "",
+    search_all_capital_courts: bool = True,
+    client: Optional[httpx.Client] = None,
+    delay_sec: float = 0.12,
+) -> Optional[Dict[str, Any]]:
+    """
+    대법원 법원경매정보 공식 물건상세 API(PGJ15B)에서 단일 사건/물건의 원천 사실 데이터를 조회합니다.
+    (관할법원, 정확한 소재지, 공식 법정동코드, 물건종류, 전용면적, 감정가, 최저가, 유찰횟수, 매각기일, 권리/비고, 지분매각 여부)
+    """
+    if not COURT_BASE_URL:
+        return None
+    norm_case = normalize_case_no(case_no)
+    sa_no = case_no_to_sa_no(norm_case)
+    if not sa_no:
+        return None
+
+    candidates: List[str] = []
+    if court_code or court_name or address:
+        candidates = infer_candidate_court_codes(
+            court_code=court_code, court_name=court_name, address=address
+        )
+    if search_all_capital_courts:
+        for cc in CAPITAL_COURT_SEARCH_ORDER:
+            if cc not in candidates:
+                candidates.append(cc)
+    if not candidates:
+        candidates = list(CAPITAL_COURT_SEARCH_ORDER)
+
+    own_client = client is None
+    if own_client:
+        client = create_courtauction_session()
+
+    referer_item = f"{COURT_BASE_URL}/pgj/index.on?w2xPath=/pgj/ui/pgj100/PGJ15BM01.xml"
+    try:
+        matched_cc = ""
+        res_data: Dict[str, Any] = {}
+        for cc in candidates:
+            for attempt in range(2):
+                try:
+                    r_item = client.post(
+                        COURT_ITEM_DETAIL_URL,
+                        json={
+                            "dma_srchGdsDtlSrch": {
+                                "csNo": sa_no,
+                                "cortOfcCd": cc,
+                                "dspslGdsSeq": str(max(1, int(item_no))),
+                                "pgmId": "PGJ151F01",
+                                "srchInfo": "",
+                            }
+                        },
+                        headers=_court_headers(referer_item),
+                    )
+                    if r_item.status_code == 200:
+                        body_data = (r_item.json() or {}).get("data") or {}
+                        if body_data.get("ipcheck") is False:
+                            time.sleep(1.0)
+                            continue
+                        dma = body_data.get("dma_result") or {}
+                        if dma and (dma.get("csBaseInfo") or dma.get("dspslGdsDxdyInfo")):
+                            matched_cc = cc
+                            res_data = dma
+                        break
+                except Exception as exc:
+                    logger.debug("PGJ15B detail fetch failed for %s @ %s: %s", norm_case, cc, exc)
+                if attempt == 0:
+                    time.sleep(0.5)
+            if matched_cc:
+                break
+            if delay_sec > 0:
+                time.sleep(delay_sec)
+
+        if not matched_cc or not res_data:
+            return None
+
+        cs_bas = res_data.get("csBaseInfo") or {}
+        dxdy = res_data.get("dspslGdsDxdyInfo") or {}
+        objs = res_data.get("gdsDspslObjctLst") or []
+        dxdys = res_data.get("gdsDspslDxdyLst") or []
+        bld_all = res_data.get("bldSdtrDtlLstAll") or []
+        eval_pts = res_data.get("aeeWevlMnpntLst") or []
+        land_all = res_data.get("rgltLandLstAll") or []
+
+        obj0 = objs[0] if (isinstance(objs, list) and objs) else {}
+        official_court_name = str(cs_bas.get("cortOfcNm") or cs_bas.get("cortSptNm") or court_name or "").strip()
+        official_court_code = matched_cc.lstrip("B")
+
+        raw_addr = str(obj0.get("userPrintSt") or "").strip()
+        if not raw_addr:
+            parts = [
+                str(obj0.get(k) or "").strip()
+                for k in ("adongSdNm", "adongSggNm", "adongEmdNm", "rprsLtnoAddr", "bldNm")
+                if obj0.get(k)
+            ]
+            raw_addr = " ".join(parts)
+        official_addr = clean_scraped_address(re.sub(r"\s+", " ", raw_addr).strip())
+
+        sd_cd = str(obj0.get("rprsAdongSdCd") or "").strip()
+        sgg_cd = str(obj0.get("rprsAdongSggCd") or "").strip()
+        emd_cd = str(obj0.get("rprsAdongEmdCd") or "").strip()
+        ri_cd = str(obj0.get("rprsAdongRiCd") or "00").strip() or "00"
+        lawd_cd = f"{sd_cd}{sgg_cd}" if (len(sd_cd) == 2 and len(sgg_cd) == 3) else ""
+        bjdong_cd = f"{lawd_cd}{emd_cd}{ri_cd}" if (lawd_cd and len(emd_cd) == 3) else ""
+        dong_name = str(obj0.get("adongEmdNm") or "").strip()
+        bld_name = str(obj0.get("bldNm") or "").strip()
+
+        scl_cd = str(obj0.get("sclDspslGdsLstUsgCd") or "").strip()
+        prop_type = SCL_USAGE_CODE_TO_TYPE.get(scl_cd, "")
+        remarks_raw = " ".join(
+            str(dxdy.get(k) or "").strip()
+            for k in ("dspslGdsRmk", "gdsSpcfcRmk")
+            if dxdy.get(k)
+        )
+        if not prop_type:
+            if "아파트" in official_addr or "아파트" in remarks_raw:
+                prop_type = "아파트"
+            elif "오피스텔" in official_addr or "오피스텔" in remarks_raw:
+                prop_type = "오피스텔"
+            elif any(k in remarks_raw for k in ("다세대", "연립", "빌라")):
+                prop_type = "다세대(빌라)"
+            else:
+                prop_type = "아파트"
+
+        area_text = " ".join(
+            str(x)
+            for x in (
+                obj0.get("objctArDts") or "",
+                obj0.get("pjbBuldList") or "",
+            )
+            if x
+        )
+        exclusive_area = extract_original_exclusive_area_m2(area_text, fallback_area_m2=0.0)
+        if exclusive_area <= 0:
+            m_area = re.search(r"(\d{1,3}(?:\.\d{1,2})?)\s*(?:㎡|m2)", area_text)
+            if m_area:
+                val = float(m_area.group(1))
+                if 8.0 <= val <= 500.0:
+                    exclusive_area = round(val, 2)
+
+        land_share_m2 = 0.0
+        if isinstance(land_all, list):
+            for grp in land_all:
+                rows = grp if isinstance(grp, list) else [grp]
+                for lrow in rows:
+                    if isinstance(lrow, dict):
+                        ldts = str(lrow.get("rgltLandDtlDts") or lrow.get("landAr") or "")
+                        m_ld = re.search(r"(\d{1,4}(?:\.\d{1,2})?)\s*(?:㎡|m2)", ldts)
+                        if m_ld:
+                            land_share_m2 += float(m_ld.group(1))
+
+        appraisal_price = int(dxdy.get("aeeEvlAmt") or obj0.get("aeeEvlAmt") or 0)
+        min_bid_price = int(dxdy.get("fstPbancLwsDspslPrc") or 0)
+        auction_date = _fmt_ymd(dxdy.get("dspslDxdyYmd"))
+        failed_count = int(dxdy.get("flbdNcnt") or 0)
+
+        for drow in reversed(dxdys):
+            if str(drow.get("auctnDxdyKndCd") or "") == "01" and drow.get("tsLwsDspslPrc"):
+                if not min_bid_price:
+                    min_bid_price = int(drow["tsLwsDspslPrc"])
+                if not auction_date and drow.get("dxdyYmd"):
+                    auction_date = _fmt_ymd(drow["dxdyYmd"])
+                break
+
+        # 공식 지분매각 판별 (분자/분모 > 0 또는 비고/지분표기)
+        stk_num = int(obj0.get("dspslStkNmrtVal") or 0)
+        stk_den = int(obj0.get("dspslStkDnmnVal") or 0)
+        stk_ctt = str(obj0.get("dspslStkCtt") or "").strip()
+        is_share_official = bool(stk_num > 0 and stk_den > 0 and stk_num < stk_den)
+        share_note = f"대법원 공식 지분매각 ({stk_num}/{stk_den} {stk_ctt})".strip() if is_share_official else ""
+        if not is_share_official:
+            share_chk = analyze_share_sale(
+                text=f"{stk_ctt} {remarks_raw}",
+                address=official_addr,
+                property_type=prop_type,
+                exclusive_area_m2=exclusive_area,
+                appraisal_price=appraisal_price,
+            )
+            if share_chk["is_share_sale"]:
+                is_share_official = True
+                share_note = str(share_chk["reason"])
+
+        base_right_raw = str(dxdy.get("tprtyRnkHypthcStngDts") or "").strip()
+        assumed_parts = [
+            re.sub(r"\s+", " ", str(dxdy.get(k) or "")).strip()
+            for k in ("ndstrcRghCtt", "sprfcExstcDts")
+            if dxdy.get(k)
+        ]
+        assumed_note = " / ".join(assumed_parts)
+        approval_date, total_floors = _extract_official_approval_and_floors(bld_all, eval_pts)
+
+        eval_summary = " ".join(
+            re.sub(r"\s+", " ", str(ep.get("aeeWevlMnpntCtt") or "")).strip()
+            for ep in eval_pts[:4]
+            if isinstance(ep, dict) and ep.get("aeeWevlMnpntCtt")
+        )[:400]
+
+        return {
+            "source": "courtauction_pgj15b",
+            "court_code": official_court_code,
+            "court_name": official_court_name,
+            "case_no": norm_case,
+            "item_no": int(dxdy.get("dspslGdsSeq") or item_no),
+            "address": official_addr,
+            "complex_name": bld_name,
+            "dong_name": dong_name,
+            "lawd_cd": lawd_cd,
+            "bjdong_cd": bjdong_cd,
+            "property_type": prop_type,
+            "exclusive_area_m2": exclusive_area,
+            "land_share_m2": round(land_share_m2, 2),
+            "appraisal_price": appraisal_price,
+            "min_bid_price": min_bid_price,
+            "failed_count": failed_count,
+            "auction_date": auction_date,
+            "base_right_raw": base_right_raw,
+            "assumed_rights_note": assumed_note,
+            "remarks": re.sub(r"\s+", " ", remarks_raw).strip(),
+            "approval_date": approval_date,
+            "total_floors": total_floors,
+            "is_share_sale": is_share_official,
+            "share_sale_note": share_note,
+            "evaluation_summary": eval_summary,
         }
     finally:
         if own_client:
