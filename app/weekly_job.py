@@ -19,6 +19,7 @@ from app.database import (
 )
 from app.screener import format_watchlist_alert_message
 from app.telegram_notifier import (
+    send_honey_deals_top10_alert,
     send_large_apartment_auction_alert,
     send_telegram_report,
     send_watchlist_new_items_alert,
@@ -92,7 +93,8 @@ async def run_daily_alert_batch(
 async def run_weekly_report_notify(trigger_source: str = "app_weekly_report") -> dict:
     """
     주 1회(월요일 09:05) 수집기 워커가 갱신해 둔 DB 데이터를 바탕으로
-    매력 매물 리포트·신규 안전 매물·추가 유찰 조회사건·500세대+ 대단지 알림을 텔레그램으로 발송합니다.
+    매력 매물 리포트·신규 안전 매물·추가 유찰 조회사건·500세대+ 대단지 알림을 발송하고,
+    정기리포트 맨 마지막에 서울·대단지·12억 이하 꿀매물 TOP 10을 함께 발송합니다.
     """
     LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -102,7 +104,7 @@ async def run_weekly_report_notify(trigger_source: str = "app_weekly_report") ->
     history = load_winning_history()
     attractive = [p for p in all_props if p.is_attractive]
 
-    tg_res = await send_telegram_report(attractive, history)
+    tg_res = await send_telegram_report(attractive, history, include_honey_top10=False)
     watchlist_alert_res = None
     if watchlist_sync["new_items"]:
         watchlist_alert_res = await send_watchlist_new_items_alert(watchlist_sync["new_items"])
@@ -117,12 +119,14 @@ async def run_weekly_report_notify(trigger_source: str = "app_weekly_report") ->
         mark_notified=True,
         include_share_auction=False,
     )
+    honey_top10_alert_res = await send_honey_deals_top10_alert(all_props=all_props)
 
     log_line = (
         f"[{now_str}] source={trigger_source} | props={len(all_props)} | "
         f"attractive={len(attractive)} | safe_pool={watchlist_sync['safe_count']} "
         f"(new={watchlist_sync['new_count']}) | newly_failed_searched={failed_searched_alert_res.get('failed_count', 0)} | "
         f"large_apt_notified={large_apt_alert_res.get('matched_count', 0)} | "
+        f"honey_top10={honey_top10_alert_res.get('matched_count', 0)} | "
         f"history={len(history)} | telegram_ok={tg_res.get('ok')} | msg_ids={tg_res.get('message_ids')}\n"
     )
     with open(LOG_PATH, "a", encoding="utf-8") as f:
@@ -143,6 +147,7 @@ async def run_weekly_report_notify(trigger_source: str = "app_weekly_report") ->
         "watchlist_alert": watchlist_alert_res,
         "failed_searched_alert": failed_searched_alert_res,
         "large_apt_alert": large_apt_alert_res,
+        "honey_top10_alert": honey_top10_alert_res,
     }
 
 

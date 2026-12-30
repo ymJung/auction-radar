@@ -6,6 +6,10 @@ from shared.config import settings
 FILTER_STATUS_ACTIVE = "ACTIVE"
 FILTER_STATUS_EXCLUDED_SHARE_SALE = "EXCLUDED_SHARE_SALE"
 
+AREA_STATUS_VERIFIED = "VERIFIED"
+AREA_STATUS_UNVERIFIED = "AREA_UNVERIFIED"
+AREA_STATUS_SANITY_FAILED = "AREA_SANITY_CHECK_FAILED"
+
 # Collector Job Types (DB Trigger Queue Contract)
 JOB_TYPE_RESIDENTIAL_SYNC = "residential_sync"
 JOB_TYPE_COUNTRY_HOUSE_SYNC = "country_house_sync"
@@ -26,6 +30,8 @@ class DiscoData(BaseModel):
     recent_sold_case: str = Field(..., description="최근 인근 실제 매각 사례 요약")
     price_per_pyeong: int = Field(..., description="인근 실거래 평당가(원)")
     distance_m: int = Field(default=120, description="기준 매물과의 거리(m)")
+    matched_area_m2: Optional[float] = Field(default=None, description="매칭된 인근 사례 전용면적(㎡) — SSOT ±5㎡ 검증용")
+    matched_property_type: str = Field(default="", description="매칭된 인근 사례 물건종류 (아파트/오피스텔 등)")
     source_url: str = Field(default_factory=lambda: settings.DISCO_BASE_URL, description="디스코 지도 참조 링크")
 
 
@@ -36,10 +42,23 @@ class MolitTransactionItem(BaseModel):
     exclusive_area_m2: float
     floor: int
     deal_amount: int  # 원 단위
+    property_type: str = Field(default="", description="실거래 물건종류 (아파트/오피스텔/연립다세대 등)")
+
+
+class MolitJeonseItem(BaseModel):
+    """국토부 전월세 실거래 개별 순수 전세 거래 건 (monthly_rent == 0)"""
+    contract_date: str
+    building_name: str
+    exclusive_area_m2: float
+    floor: int
+    deposit_amount: int  # 원 단위 (전세 보증금)
+    monthly_rent: int = 0
+    contract_type: str = Field(default="", description="계약구분 (신규 / 갱신 등)")
+    property_type: str = Field(default="", description="실거래 물건종류 (아파트/오피스텔/연립다세대)")
 
 
 class MolitData(BaseModel):
-    """② 국토부 실거래: 그 동네 거래 통째로 받기"""
+    """② 국토부 실거래: 그 동네 매매 + 전월세 실거래 통째로 받기"""
     dong_name: str = Field(..., description="법정동 명칭")
     lawd_cd: str = Field(..., description="법정동 코드(5자리, 시군구 코드)")
     bjdong_cd: str = Field(default="", description="법정동 코드(10자리, 시도+시군구+법정동 전체 코드)")
@@ -49,6 +68,18 @@ class MolitData(BaseModel):
     max_deal_price: int = Field(..., description="동네 유사 면적 최고 실거래가(원)")
     recent_trend: str = Field(..., description="동네 실거래 추세 (상승/보합/강보합 등)")
     transactions: List[MolitTransactionItem] = Field(default_factory=list, description="동네 실거래 표본 목록")
+    # 1순위 공공데이터 확장: 국토부 전월세(순수 전세) 실거래가
+    jeonse_tx_count: int = Field(default=0, description="국토부 순수 전세(월세=0) SSOT 일치 실거래 건수")
+    jeonse_avg_deposit: int = Field(default=0, description="국토부 순수 전세 실거래 보증금 평균(원)")
+    jeonse_min_deposit: int = Field(default=0, description="국토부 순수 전세 실거래 보증금 최저(원)")
+    jeonse_max_deposit: int = Field(default=0, description="국토부 순수 전세 실거래 보증금 최고(원)")
+    jeonse_new_contract_avg: int = Field(default=0, description="국토부 신규 전세 계약 평균 보증금(원, 갱신 제외)")
+    jeonse_transactions: List[MolitJeonseItem] = Field(default_factory=list, description="국토부 순수 전세 실거래 표본 목록")
+    candidate_total_count: int = Field(default=0, description="동네 전체 실거래 후보 건수 (면적·유형 필터 전)")
+    candidate_area_min: Optional[float] = Field(default=None, description="동네 실거래 후보 최소 전용면적(㎡)")
+    candidate_area_max: Optional[float] = Field(default=None, description="동네 실거래 후보 최대 전용면적(㎡)")
+    candidate_area_distribution: List[str] = Field(default_factory=list, description="동네 실거래 후보 대표 면적 분포 요약")
+    mismatch_diagnostic: str = Field(default="", description="실거래 매칭 0건 시 SSOT 기준면적 vs 동네 후보 면적 분포 진단 요약")
     source_url: str = Field(default_factory=lambda: settings.MOLIT_RT_BASE_URL, description="국토부 실거래가 공개시스템")
 
 
@@ -62,7 +93,7 @@ class AsilData(BaseModel):
 
 
 class BdsPlanetData(BaseModel):
-    """④ 부동산플래닛: 건물이 몇 년 됐는지 (준공연도/노후도 및 단지 세대수)"""
+    """④ 부동산플래닛 · 건축물대장 · K-apt: 건물 연식/노후도, 위반건축물, 단지 세대수/주차/관리비"""
     approval_date: str = Field(..., description="사용승인일 (YYYY-MM-DD)")
     built_year: int = Field(..., description="준공연도")
     building_age_years: int = Field(..., description="건물 연식 (2026년 기준 몇 년 됐는지)")
@@ -70,6 +101,16 @@ class BdsPlanetData(BaseModel):
     household_count: int = Field(default=0, description="단지 총 세대수 (예: 9510, 미확인 시 0)")
     structure_type: str = Field(default="철근콘크리트조", description="주구조")
     age_condition_grade: str = Field(..., description="연식 상태 등급 (신축급/준신축/구축/노후-재개발기대)")
+    # 1순위 공공데이터 확장: 국토부 건축물대장(위반건축물) + K-apt(관리비/주차/난방)
+    building_registry_verified: bool = Field(default=False, description="국토부 건축물대장 OpenAPI 교차검증 완료 여부")
+    is_violation_building: bool = Field(default=False, description="건축물대장 위반건축물 등재 여부 (대출/보증보험 불가 및 이행강제금 리스크)")
+    violation_building_note: str = Field(default="", description="위반건축물 상세 감지 근거 및 주의 안내")
+    kapt_code: str = Field(default="", description="K-apt 공동주택 단지 코드")
+    kapt_verified: bool = Field(default=False, description="K-apt 공동주택관리정보시스템 공식 연동 여부")
+    heating_type: str = Field(default="", description="K-apt 난방방식 (지역난방/개별난방/중앙난방 등)")
+    total_parking_count: int = Field(default=0, description="K-apt/건축물대장 총 주차대수")
+    parking_per_household: float = Field(default=0.0, description="세대당 주차대수")
+    kapt_monthly_common_mgmt_fee: int = Field(default=0, description="K-apt 공식 월평균 공용관리비 추정/조회액(원)")
     source_url: str = Field(default_factory=lambda: settings.BDSPLANET_BASE_URL, description="부동산플래닛 링크")
 
 
@@ -90,6 +131,18 @@ class NaverLandData(BaseModel):
     asking_sale_avg: int = Field(..., description="현재 네이버부동산 매매 평균 호가(원)")
     asking_jeonse_avg: int = Field(..., description="현재 네이버부동산 전세 평균 호가(원)")
     active_listing_count: int = Field(..., description="현재 등록된 매물 수")
+    jeonse_listing_count: Optional[int] = Field(
+        default=None,
+        description="실제 수집된 전세 매물/실거래 표본 수 (0이면 전세 시세 미확인)",
+    )
+    jeonse_is_verified: Optional[bool] = Field(
+        default=None,
+        description="실제 전세 시세 표본 기반 확인 여부 (False이면 수동 조회 필요)",
+    )
+    matched_area_m2: Optional[float] = Field(
+        default=None,
+        description="네이버부동산 매칭 평형 전용면적(㎡) — SSOT ±5㎡ 검증용",
+    )
     verified_property_type: str = Field(default="", description="네이버부동산·실거래 단지 대조를 통해 재검증된 물건종류 (아파트/오피스텔/다세대(빌라))")
     verification_source: str = Field(default="", description="물건종류 재검증 출처 및 판정 근거")
     source_url: str = Field(default_factory=lambda: settings.NAVER_LAND_BASE_URL, description="네이버부동산 링크")
@@ -113,6 +166,10 @@ class BidRecommendation(BaseModel):
     estimated_eviction_and_tax: int = Field(..., description="소유자 명도협의금 및 취득세/부대비용 추정액(원)")
     expected_net_profit: int = Field(..., description="적정 입찰가 낙찰 시 모든 비용(미납관리비 포함) 차감 후 예상 안전마진(원)")
     similar_cases_count: int = Field(..., description="참조한 유사 조건 과거 낙찰 추적 사례 수")
+    is_estimated_price: bool = Field(
+        default=False,
+        description="실거래/디스코 API 미연동 감정가 기준 추정치 기반 산출 여부",
+    )
     rationale: List[str] = Field(default_factory=list, description="입찰가 산정 세부 근거")
 
 
@@ -126,6 +183,10 @@ class AuctionProperty(BaseModel):
     property_type: str = Field(..., description="물건종류 (아파트/오피스텔/다세대빌라/근린주택)")
     address: str = Field(..., description="소재지 주소")
     exclusive_area_m2: float = Field(..., description="전용면적(㎡) — 등기/건축물대장상 원 전용면적 기준")
+    ssot_exclusive_area_m2: float = Field(
+        default=0.0,
+        description="대법원 경매 물건상세(현황조사서·등기부·건물내역) SSOT 전용면적(㎡) — 외부 매칭 덮어쓰기 금지",
+    )
     original_exclusive_area_m2: float = Field(
         default=0.0,
         description="등기/건축물대장상 원 전용면적(㎡) — 지분매각 로그 저장 및 시세 매칭 보호용(매각 지분 면적 아님)",
@@ -140,8 +201,40 @@ class AuctionProperty(BaseModel):
     status: str = Field(default="진행중", description="진행상태 (진행중 / 낙찰 / 유찰)")
 
     # 이상치 검증(Sanity Check) 플래그 및 경고
+    area_verification_status: str = Field(
+        default=AREA_STATUS_VERIFIED,
+        description="전용면적 검증 상태 ('VERIFIED' / 'AREA_UNVERIFIED' / 'AREA_SANITY_CHECK_FAILED')",
+    )
+    area_verification_warning: str = Field(
+        default="",
+        description="전용면적 미검증 또는 평당가 이상치 경고 메시지 (P0 최우선 노출)",
+    )
+    land_share_unverified: bool = Field(
+        default=False,
+        description="대지권 면적 미확인(파싱 누락) 여부 — 임의 폴백 계산 금지",
+    )
     sanity_check_passed: bool = Field(default=True, description="파싱 데이터 이상치 검증(Sanity Check) 통과 여부")
     sanity_warnings: List[str] = Field(default_factory=list, description="파싱 이상치 검증 경고 메시지 목록")
+    is_estimated_price: bool = Field(
+        default=False,
+        description="시세/실거래 출처가 API 미연동·추정치·감정가기준추정 기반인지 여부",
+    )
+    market_price_status: str = Field(
+        default="검증 완료",
+        description="시세 검증 상태 ('검증 완료' / '시세 미검증')",
+    )
+    estimated_price_reasons: List[str] = Field(
+        default_factory=list,
+        description="추정치 시세 판정 근거 목록",
+    )
+    area_matching_warnings: List[str] = Field(
+        default_factory=list,
+        description="외부 시세/단지 매칭 시 SSOT 전용면적(±5㎡) 또는 혼합단지 물건종류 불일치로 폐기된 로그",
+    )
+    failed_count_warning: str = Field(
+        default="",
+        description="유찰 횟수 교차 검증 불일치 경고 또는 보정 내역",
+    )
 
     @property
     def case_with_item_label(self) -> str:
@@ -212,8 +305,15 @@ class AuctionProperty(BaseModel):
             self.is_share_auction = True
             if self.filter_status == FILTER_STATUS_ACTIVE:
                 self.filter_status = FILTER_STATUS_EXCLUDED_SHARE_SALE
-        if self.original_exclusive_area_m2 <= 0 and self.exclusive_area_m2 > 0:
+        if self.ssot_exclusive_area_m2 > 0:
+            self.exclusive_area_m2 = self.ssot_exclusive_area_m2
+            if self.original_exclusive_area_m2 <= 0:
+                self.original_exclusive_area_m2 = self.ssot_exclusive_area_m2
+        elif self.original_exclusive_area_m2 <= 0 and self.exclusive_area_m2 > 0:
             self.original_exclusive_area_m2 = self.exclusive_area_m2
+            self.ssot_exclusive_area_m2 = self.exclusive_area_m2
+        elif self.ssot_exclusive_area_m2 <= 0 and self.exclusive_area_m2 > 0:
+            self.ssot_exclusive_area_m2 = self.original_exclusive_area_m2 or self.exclusive_area_m2
         return self
 
 

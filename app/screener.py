@@ -17,6 +17,7 @@ from shared.auction_utils import (
     normalize_case_no,
     resolve_court_code,
 )
+from shared.location_intel import LocationIntel
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,12 @@ class ScreeningConfig:
     )
     # 시세(실거래가 또는 KB시세 하한가) 연동 필수 여부
     require_market_price: bool = True
+    # 실거래 API 미연동 추정치 시세 제외 여부
+    exclude_estimated_market_price: bool = True
+    # 낙찰/취하/기각/변경/정지 등 종료 상태 물건 기본 스크리닝 제외 여부
+    exclude_closed_status: bool = True
+    # 매각기일 < 기준일 경과 물건 기본 스크리닝 제외 여부 (reference_date 전달 시에도 적용)
+    exclude_expired_date: bool = False
 
 
 def extract_complex_name(prop_or_dict: Union[AuctionProperty, Dict[str, Any]]) -> str:
@@ -182,6 +189,8 @@ class SafePropertyScreener:
     def screen(
         self,
         prop: Union[AuctionProperty, Dict[str, Any], None],
+        reference_date: Optional[date] = None,
+        exclude_expired_date: Optional[bool] = None,
     ) -> ScreeningResult:
         """
         단일 경매 매물이 4대 안전 매물 조건을 모두 충족하는지 보수적으로 판별합니다.
@@ -268,6 +277,28 @@ class SafePropertyScreener:
             rejection_reasons.append("파싱 데이터 이상치 검증(Sanity Check) 미통과")
         if not data["base_right_info"].strip() or not data["occupancy_detail"].strip():
             rejection_reasons.append("권리분석 또는 점유현황 텍스트 파싱 누락 (보수적 제외)")
+
+        # 0-C. 종료 상태(낙찰/취하/기각/변경/정지 등) 및 기일경과 물건 제외
+        check_expired = (
+            exclude_expired_date
+            if exclude_expired_date is not None
+            else (self.config.exclude_expired_date or reference_date is not None)
+        )
+        if self.config.exclude_closed_status and is_closed_auction_status(
+            data["auction_status"], data["winning_bid_price"]
+        ):
+            rejection_reasons.append(
+                f"종료 물건(복기 대상) 기본 스크리닝 제외: 현재 상태 '{data['auction_status']}'"
+            )
+        elif check_expired and is_auction_closed_or_expired(
+            data["auction_status"],
+            data["auction_date"],
+            data["winning_bid_price"],
+            today_str=reference_date.isoformat() if reference_date else None,
+        ):
+            rejection_reasons.append(
+                f"매각기일 경과/종료 물건 기본 스크리닝 제외: 매각기일 {data['auction_date']} (상태: '{data['auction_status']}')"
+            )
 
         if rejection_reasons:
             return ScreeningResult(
@@ -401,6 +432,14 @@ class SafePropertyScreener:
                 else ""
             )
             court_code = prop.court_code or resolve_court_code(prop.court_name)
+            est_kws = ("미연동", "추정치", "감정가기준추정", "감정가 기준 추정")
+            molit_trend = (prop.molit.recent_trend if prop.molit else "") or ""
+            disco_case = (prop.disco.recent_sold_case if prop.disco else "") or ""
+            is_est_price = bool(
+                prop.is_estimated_price
+                or any(k in molit_trend for k in est_kws)
+                or any(k in disco_case for k in est_kws)
+            )
             return {
                 "case_no": normalize_case_no(prop.case_no),
                 "item_no": int(prop.item_no or 1),
@@ -421,10 +460,13 @@ class SafePropertyScreener:
                 "auction_status": (prop.status or "진행중").strip(),
                 "winning_bid_price": prop.winning_bid_price,
                 "sanity_check_passed": bool(prop.sanity_check_passed),
+                "is_estimated_price": is_est_price,
                 "has_tenant": prop.has_tenant,
                 "occupant_type": (prop.occupant_type or "").strip(),
                 "occupancy_detail": (prop.occupancy_detail or "").strip(),
                 "has_rights_defect": prop.has_rights_defect,
+                "is_violation_building": bool(prop.bdsplanet.is_violation_building if prop.bdsplanet else False),
+                "violation_building_note": (prop.bdsplanet.violation_building_note if prop.bdsplanet else "").strip(),
                 "is_share_auction": bool(prop.is_share_auction or prop.is_share_sale),
                 "is_share_sale": bool(prop.is_share_sale or prop.is_share_auction),
                 "share_ratio_note": (prop.share_ratio_note or "").strip(),
@@ -488,6 +530,17 @@ class SafePropertyScreener:
         exc_area = float(prop.get("exclusive_area_m2") or 0.0)
         orig_area = float(prop.get("original_exclusive_area_m2") or exc_area or 0.0)
 
+        bds_obj = prop.get("bdsplanet")
+        is_violation_bldg = bool(
+            prop.get("is_violation_building", False)
+            or (isinstance(bds_obj, dict) and bds_obj.get("is_violation_building", False))
+        )
+        violation_note = str(
+            prop.get("violation_building_note")
+            or (bds_obj.get("violation_building_note") if isinstance(bds_obj, dict) else "")
+            or ""
+        ).strip()
+
         return {
             "case_no": norm_case,
             "item_no": int(prop.get("item_no") or 1),
@@ -506,10 +559,13 @@ class SafePropertyScreener:
             "auction_status": str(prop.get("auction_status") or prop.get("status") or "진행중").strip(),
             "winning_bid_price": prop.get("winning_bid_price"),
             "sanity_check_passed": bool(prop.get("sanity_check_passed", True)),
+            "is_estimated_price": bool(prop.get("is_estimated_price", False)),
             "has_tenant": prop.get("has_tenant"),
             "occupant_type": str(prop.get("occupant_type") or "").strip(),
             "occupancy_detail": str(prop.get("occupancy_detail") or "").strip(),
             "has_rights_defect": bool(prop.get("has_rights_defect", False)),
+            "is_violation_building": is_violation_bldg,
+            "violation_building_note": violation_note,
             "is_share_auction": raw_share_flag,
             "is_share_sale": raw_share_flag,
             "share_ratio_note": str(prop.get("share_ratio_note") or "").strip(),
@@ -604,7 +660,15 @@ class SafePropertyScreener:
 
         ref_market = data["reference_market_price"]
         market_discount_ratio: Optional[float] = None
-        if ref_market and ref_market > 0:
+        if (
+            self.config.require_market_price
+            and self.config.exclude_estimated_market_price
+            and data.get("is_estimated_price")
+        ):
+            rejection_reasons.append(
+                "⚠️ 실거래 API 미연동 추정치 기반 — 실제 실거래 시세 확인 전 안전 매물 선정 보류"
+            )
+        elif ref_market and ref_market > 0:
             market_discount_ratio = (ref_market - min_bid) / ref_market
             if market_discount_ratio < self.config.min_market_discount_ratio - 1e-6:
                 rejection_reasons.append(
@@ -646,6 +710,11 @@ class SafePropertyScreener:
         if data["assumed_rights_amount"] != 0:
             rejection_reasons.append(
                 f"인수 권리/보증금 존재: {data['assumed_rights_amount']:,}원 (인수액 0원이어야 함)"
+            )
+        if data.get("is_violation_building"):
+            v_note = data.get("violation_building_note") or "건축물대장 표제부 위반건축물 등재"
+            rejection_reasons.append(
+                f"🚨 건축물대장 위반건축물 등재 ({v_note} — 정책대출·전세보증보험 불가 및 이행강제금 리스크)"
             )
         if data["has_rights_defect"]:
             rejection_reasons.append("권리상 하자 플래그(has_rights_defect=True) 존재")
@@ -867,3 +936,378 @@ def format_watchlist_alert_message(new_items: Sequence[WatchlistPoolItem]) -> st
         )
 
     return "\n".join(lines)
+
+
+HONEY_SEOUL_CORE_DISTRICTS: Tuple[str, ...] = (
+    "강남구",
+    "서초구",
+    "송파구",
+    "용산구",
+    "성동구",
+    "마포구",
+    "광진구",
+    "중구",
+    "종로구",
+    "양천구",
+    "영등포구",
+    "동작구",
+    "강동구",
+    "서대문구",
+    "성북구",
+)
+
+
+@dataclass
+class HoneyDealRankedItem:
+    """정기리포트 꿀매물 TOP 10 선정 결과 항목 (대단지·가격·권리·역세권·학군 종합)"""
+
+    rank: int
+    prop: AuctionProperty
+    complex_name: str
+    honey_score: int
+    households: int
+    pyeong: float
+    min_bid_ratio_pct: int
+    reference_market_price: int
+    safety_margin_won: int
+    reasons: List[str] = field(default_factory=list)
+    caution_note: str = ""
+    location_intel: Optional[LocationIntel] = None
+    transit_score: int = 0
+    school_score: int = 0
+
+
+def _resolve_reference_market_price(prop: AuctionProperty) -> Tuple[int, bool]:
+    """실거래/추정 시세 중 신뢰 가능한 기준 시세와 검증 완료 여부를 반환합니다."""
+    verified = not bool(prop.is_estimated_price)
+    if prop.molit and prop.molit.total_tx_count > 0 and prop.molit.similar_area_avg_price > 0:
+        return int(prop.molit.similar_area_avg_price), True
+    if prop.recommendation and prop.recommendation.estimated_market_value > 0:
+        return int(prop.recommendation.estimated_market_value), verified
+    if prop.disco and prop.disco.nearby_sold_price_avg > 0:
+        return int(prop.disco.nearby_sold_price_avg), verified
+    return int(prop.appraisal_price or 0), False
+
+
+def _extract_honey_complex_name(prop: AuctionProperty) -> str:
+    """단지명이 법정동명(예: '신대방동')으로만 추출된 경우 주소 본문에서 실제 아파트 단지명을 추출합니다."""
+    cand = extract_complex_name(prop)
+    addr = (prop.address or "").strip()
+    if cand and not re.match(r"^[가-힣0-9]+(?:동|동\d+가|가)$", cand):
+        return cand
+    # 주소 패턴: '... XX동 719 동작상떼빌 101동 ...' 또는 '... (삼성동,삼성동센트럴아이파크)'
+    m_paren = re.search(r"\([^,)]+,\s*([^)]+)\)", addr)
+    if m_paren:
+        extracted = m_paren.group(1).strip()
+        if extracted:
+            return extracted
+    m_body = re.search(
+        r"(?:동|가)\s+\d+(?:-\d+)?\s+([가-힣A-Za-z0-9·\-\s]{2,28}?)(?=\s+(?:제?\d+동|제?\d+층|\d+층|\d+호|[가-힣A-Za-z]+동\s+\d+층)|$)",
+        addr,
+    )
+    if m_body:
+        extracted = m_body.group(1).strip()
+        if extracted and not re.match(r"^\d", extracted):
+            return extracted
+    return cand or "아파트"
+
+
+def select_honey_deals_top10(
+    properties: Sequence[AuctionProperty],
+    *,
+    limit: Optional[int] = None,
+    max_min_bid_price: Optional[int] = None,
+    min_exclusive_area_m2: Optional[float] = None,
+    preferred_city: Optional[str] = None,
+    reference_date: Optional[date] = None,
+    location_intel_map: Optional[Dict[Tuple[str, str, int], LocationIntel]] = None,
+) -> List[HoneyDealRankedItem]:
+    """
+    진행 중인 경매 매물 중 '서울 · 대단지 선호 · 최저가 12억 이하 · 20평대(전용 49㎡) 이상 ·
+    권리상 하자 없음 · 지분매각 제외' 조건으로
+    대단지 + 가격할인 + 권리안전 + 역세권 + 학군(초품아·학군티어·학원가)을 종합 평가해 TOP N을 선정합니다.
+    """
+    top_n = max(1, int(limit if limit is not None else settings.HONEY_TOP10_LIMIT))
+    cap_price = int(
+        max_min_bid_price
+        if max_min_bid_price is not None
+        else settings.HONEY_TOP10_MAX_MIN_BID
+    )
+    min_area = float(
+        min_exclusive_area_m2
+        if min_exclusive_area_m2 is not None
+        else settings.HONEY_TOP10_MIN_AREA_M2
+    )
+    city_kw = (
+        preferred_city
+        if preferred_city is not None
+        else settings.HONEY_TOP10_PREFERRED_CITY
+    ).strip()
+    today_str = (reference_date or date.today()).isoformat()
+
+    fallback_intel_by_case: Dict[Tuple[str, int], LocationIntel] = {}
+    if location_intel_map:
+        for (_, cn, ino), intel in location_intel_map.items():
+            fallback_intel_by_case[(normalize_case_no(cn), int(ino))] = intel
+
+    scored_rows: List[Tuple[Tuple[int, int, int, int, str], HoneyDealRankedItem]] = []
+    seen_keys: set[Tuple[str, str, int]] = set()
+
+    for p in properties:
+        # 1) 중복 제거
+        norm_cn = normalize_case_no(p.case_no)
+        key = (
+            resolve_court_code(p.court_name or p.court_code or ""),
+            norm_cn,
+            int(p.item_no or 1),
+        )
+        if key in seen_keys:
+            continue
+
+        # 2) 아파트/주상복합 전용
+        ptype = (p.property_type or "").strip()
+        if not ("아파트" in ptype or "주상복합" in ptype):
+            continue
+
+        # 3) 지분매각 원천 제외
+        if (
+            p.is_share_auction
+            or p.is_share_sale
+            or p.filter_status == FILTER_STATUS_EXCLUDED_SHARE_SALE
+        ):
+            continue
+        share_check = analyze_share_sale(
+            text=" ".join(
+                t for t in (p.base_right_info, p.occupancy_detail, p.unpaid_mgmt_note) if t
+            ),
+            address=p.address or "",
+            property_type=ptype,
+            exclusive_area_m2=float(p.exclusive_area_m2 or 0.0),
+            appraisal_price=int(p.appraisal_price or 0),
+        )
+        if share_check.get("is_share_sale"):
+            continue
+
+        # 4) 진행 중 & 기일 미경과 매물만
+        status_str = (p.status or "").strip()
+        if any(kw in status_str for kw in CLOSED_AUCTION_STATUS_KEYWORDS):
+            continue
+        if p.winning_bid_price and p.winning_bid_price > 0:
+            continue
+        if not p.auction_date or p.auction_date < today_str:
+            continue
+
+        # 5) 지역 · 예산 · 평형 필터
+        addr = (p.address or "").strip()
+        if city_kw and not addr.startswith(city_kw):
+            continue
+        if p.min_bid_price <= 0 or p.appraisal_price <= 0:
+            continue
+        if cap_price > 0 and p.min_bid_price > cap_price:
+            continue
+        area_m2 = float(p.exclusive_area_m2 or 0.0)
+        if area_m2 < min_area:
+            continue
+
+        # 6) 명백한 권리상 하자·특수권리 제외
+        if p.has_rights_defect or int(p.assumed_rights_amount or 0) > 0:
+            continue
+        risk_blob = f"{p.base_right_info or ''} {p.occupancy_detail or ''}"
+        if any(
+            kw in risk_blob
+            for kw in (
+                "유치권",
+                "법정지상권",
+                "대지권미등기",
+                "대지권 미등기",
+                "선순위 가처분",
+                "선순위가처분",
+                "선순위 가등기",
+                "선순위가등기",
+                "위반건축물",
+            )
+        ):
+            continue
+
+        seen_keys.add(key)
+
+        # ---- 종합 꿀매물 점수 산출 (100점 만점: 대단지24 + 가격24 + 권리16 + 역세권18 + 학군18) ----
+        households = int(p.bdsplanet.household_count or 0) if p.bdsplanet else 0
+        min_ratio = p.min_bid_price / p.appraisal_price
+        min_ratio_pct = int(round(min_ratio * 100))
+        ref_mkt, mkt_verified = _resolve_reference_market_price(p)
+        margin_won = max(0, ref_mkt - p.min_bid_price)
+        pyeong = round(area_m2 / 3.3058, 1)
+
+        intel: Optional[LocationIntel] = None
+        if location_intel_map:
+            intel = location_intel_map.get(key) or fallback_intel_by_case.get(
+                (norm_cn, int(p.item_no or 1))
+            )
+
+        score = 0
+        reasons: List[str] = []
+
+        # ① 대단지 프리미엄 (최대 24점)
+        if households >= 1500:
+            score += 24
+            reasons.append(f"초대단지 {households:,}세대")
+        elif households >= 1000:
+            score += 20
+            reasons.append(f"1,000세대+ 대단지({households:,}세대)")
+        elif households >= 500:
+            score += 15
+            reasons.append(f"500세대+ 대단지({households:,}세대)")
+        elif households >= 300:
+            score += 8
+            reasons.append(f"중형단지 {households:,}세대")
+
+        # ② 할인율 & 안전마진 (최대 24점)
+        if p.failed_count >= 2 or min_ratio <= 0.70:
+            score += 18
+            reasons.append(f"{p.failed_count}회 유찰({min_ratio_pct}%)")
+        elif p.failed_count == 1 or min_ratio <= 0.82:
+            score += 12
+            reasons.append(f"{p.failed_count}회 유찰({min_ratio_pct}%)")
+        elif mkt_verified and ref_mkt > p.min_bid_price:
+            score += 8
+            reasons.append("신건 시세이하")
+        else:
+            score += 5
+
+        if mkt_verified:
+            if margin_won >= 150_000_000:
+                score += 6
+            elif margin_won >= 80_000_000:
+                score += 4
+        else:
+            if margin_won >= 200_000_000:
+                score += 3
+            elif margin_won >= 100_000_000:
+                score += 2
+
+        # ③ 권리·점유 안전성 (최대 16점)
+        if not p.has_tenant and (p.occupant_type or "") == "소유자":
+            score += 11
+            reasons.append("임차표기無·권리깨끗")
+        elif not p.has_tenant:
+            score += 8
+            reasons.append("임차표기無")
+        else:
+            score += 2
+        score += 5
+        if int(p.unpaid_mgmt_fee or 0) > 3_000_000:
+            score -= 5
+
+        # ④ 역세권 점수 (최대 18점)
+        transit_score = 0
+        if intel and intel.station_dist_m is not None:
+            if intel.is_super_station_area:
+                transit_score += 14
+                reasons.append(f"초역세권({intel.station_name} {intel.station_dist_m}m)")
+            elif intel.is_station_area:
+                transit_score += 11
+                reasons.append(f"역세권({intel.station_name} {intel.station_dist_m}m)")
+            elif intel.is_near_station_area:
+                transit_score += 6
+                reasons.append(f"준역세권({intel.station_name})")
+            else:
+                transit_score += 1
+            if intel.is_multi_line_station:
+                transit_score += 2
+            if intel.has_golden_line:
+                transit_score += 2
+        score += transit_score
+
+        # ⑤ 학군 · 초품아 · 학원가 점수 (최대 18점)
+        school_score = 0
+        if intel:
+            if intel.school_tier == "S":
+                school_score += 7
+                reasons.append(f"S학군({intel.school_tier_label})")
+            elif intel.school_tier == "A":
+                school_score += 5
+                reasons.append(f"A학군({intel.school_tier_label})")
+            elif intel.school_tier == "B":
+                school_score += 3
+            else:
+                school_score += 1
+
+            if intel.is_chopuma:
+                school_score += 5
+                reasons.append("초품아")
+            elif intel.nearest_elem_dist_m is not None and intel.nearest_elem_dist_m <= 550:
+                school_score += 3
+            elif intel.nearest_elem_dist_m is not None and intel.nearest_elem_dist_m <= 800:
+                school_score += 1
+
+            if intel.academy_800m_count >= 100:
+                school_score += 6
+                reasons.append(f"대형학원가({intel.academy_800m_count}곳)")
+            elif intel.academy_800m_count >= 50:
+                school_score += 4
+                reasons.append(f"학원가({intel.academy_800m_count}곳)")
+            elif intel.academy_800m_count >= 20:
+                school_score += 2
+            elif intel.academy_800m_count >= 10:
+                school_score += 1
+        else:
+            # LocationIntel 미전달 시에도 서울 핵심 자치구 기본 입지 보정 유지
+            if any(gu in addr for gu in HONEY_SEOUL_CORE_DISTRICTS):
+                school_score += 4
+            elif addr.startswith("서울"):
+                school_score += 2
+        score += school_score
+
+        # 평형·매력도·호재 보정 (총점 상한 100점)
+        if area_m2 >= 66.116:
+            score += 3
+        elif area_m2 >= 59.0:
+            score += 1
+        if p.is_attractive or int(p.attractiveness_score or 0) >= 70:
+            score += 3
+        if (p.asil and p.asil.is_redev_zone) or (
+            p.official_price and p.official_price.can_zero_gap_invest
+        ):
+            score += 2
+
+        final_score = max(1, min(100, score))
+
+        caution_parts: List[str] = []
+        if p.has_tenant:
+            caution_parts.append("임차인 대항력·배당요구 확인필요")
+        if int(p.unpaid_mgmt_fee or 0) > 0:
+            caution_parts.append(f"미납관리비 {p.unpaid_mgmt_fee // 10_000:,}만원")
+
+        item = HoneyDealRankedItem(
+            rank=0,
+            prop=p,
+            complex_name=_extract_honey_complex_name(p),
+            honey_score=final_score,
+            households=households,
+            pyeong=pyeong,
+            min_bid_ratio_pct=min_ratio_pct,
+            reference_market_price=ref_mkt,
+            safety_margin_won=margin_won,
+            reasons=reasons[:5],
+            caution_note=" · ".join(caution_parts),
+            location_intel=intel,
+            transit_score=transit_score,
+            school_score=school_score,
+        )
+        sort_key = (
+            -final_score,
+            -households,
+            -(transit_score + school_score),
+            -margin_won,
+            p.min_bid_price,
+            p.auction_date or "9999-12-31",
+        )
+        scored_rows.append((sort_key, item))
+
+    scored_rows.sort(key=lambda pair: pair[0])
+    top_items: List[HoneyDealRankedItem] = []
+    for idx, (_, item) in enumerate(scored_rows[:top_n], 1):
+        item.rank = idx
+        top_items.append(item)
+    return top_items

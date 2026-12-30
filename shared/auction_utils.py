@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+import logging
+import math
 import re
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote
+
+logger = logging.getLogger(__name__)
+
+AREA_MATCH_TOLERANCE_M2 = 5.0
+
+
+class AuctionMergeIntegrityError(AssertionError):
+    """복합키(법원코드·사건번호·물건번호) 또는 법정동코드·주소 불일치로 병합을 중단할 때 발생합니다."""
 
 
 def normalize_case_no(raw_text: str) -> str:
@@ -132,6 +142,206 @@ def resolve_court_code(court_name: str) -> str:
         if k in cname or cname in k:
             return code
     return "000210"
+
+
+def normalize_court_code(court_code: str = "", court_name: str = "") -> str:
+    """법원코드를 대법원 표준 6자리 숫자 코드('B' 접두어 제거)로 정규화합니다."""
+    raw = (court_code or "").strip().upper()
+    if raw.startswith("B") and len(raw) >= 7:
+        raw = raw[1:]
+    digits = re.sub(r"\D", "", raw)
+    if digits:
+        return digits.zfill(6) if len(digits) < 6 else digits[:6]
+    if court_name and court_name.strip():
+        return resolve_court_code(court_name)
+    return ""
+
+
+def make_auction_composite_key(
+    court_code: str,
+    case_no: str,
+    item_no: int = 1,
+    court_name: str = "",
+) -> Tuple[str, str, int]:
+    """
+    사건 조인·캐시·DB 식별용 표준 복합키 `(법원코드, 정규화 사건번호, 물건번호)`를 반환합니다.
+    """
+    norm_cc = normalize_court_code(court_code, court_name) or "000210"
+    norm_case = normalize_case_no(case_no)
+    return (norm_cc, norm_case, max(1, int(item_no or 1)))
+
+
+def _extract_address_region_tokens(address: str) -> Tuple[str, str, str]:
+    """주소 문자열에서 (시도, 시군구, 읍면동) 핵심 행정구역 토큰을 추출합니다."""
+    addr = clean_scraped_address(address or "")
+    if not addr:
+        return "", "", ""
+    sido = ""
+    for prefix, norm in (
+        ("서울특별시", "서울"),
+        ("서울시", "서울"),
+        ("서울", "서울"),
+        ("경기도", "경기"),
+        ("경기", "경기"),
+        ("인천광역시", "인천"),
+        ("인천시", "인천"),
+        ("인천", "인천"),
+        ("부산광역시", "부산"),
+        ("부산", "부산"),
+        ("대구광역시", "대구"),
+        ("대구", "대구"),
+        ("대전광역시", "대전"),
+        ("대전", "대전"),
+        ("광주광역시", "광주"),
+        ("광주", "광주"),
+        ("울산광역시", "울산"),
+        ("울산", "울산"),
+        ("세종특별자치시", "세종"),
+        ("세종", "세종"),
+    ):
+        if addr.startswith(prefix) or f" {prefix}" in addr:
+            sido = norm
+            break
+
+    sigungu = ""
+    m_sgg = re.search(r"([가-힣]{1,5}(?:시|군|구))\b", re.sub(r"^[가-힣]+(?:특별시|광역시|특별자치시|도)\s*", "", addr))
+    if m_sgg:
+        sigungu = m_sgg.group(1)
+
+    dong = ""
+    m_dong = re.search(r"(?:구|시|군)\s+([가-힣0-9]{1,8}(?:동|읍|면|가))\b", addr)
+    if m_dong:
+        dong = m_dong.group(1)
+    return sido, sigungu, dong
+
+
+def assert_auction_merge_integrity(
+    *,
+    base_court_code: str = "",
+    incoming_court_code: str = "",
+    base_court_name: str = "",
+    incoming_court_name: str = "",
+    base_lawd_cd: str = "",
+    incoming_lawd_cd: str = "",
+    base_address: str = "",
+    incoming_address: str = "",
+    case_no: str = "",
+    item_no: int = 1,
+    context: str = "merge",
+) -> None:
+    """
+    사건 데이터 병합 시 법원코드 · 법정동코드(LAWD_CD) · 소재지 주소 일치 여부를
+    assertion으로 엄격히 검증합니다. 불일치 시 에러 로그를 기록하고 AuctionMergeIntegrityError(AssertionError)를 발생시켜
+    병합을 즉시 중단합니다.
+    """
+    cc_a = normalize_court_code(base_court_code, base_court_name)
+    cc_b = normalize_court_code(incoming_court_code, incoming_court_name)
+    if cc_a and cc_b and cc_a != cc_b:
+        msg = (
+            f"[{context}] 법원코드 불일치로 병합 중단 (case={case_no} item={item_no}): "
+            f"기존 법원코드={cc_a}({base_court_name}) != 유입 법원코드={cc_b}({incoming_court_name})"
+        )
+        logger.error("[COMPOSITE_KEY_MERGE_ABORT] %s", msg)
+        raise AuctionMergeIntegrityError(msg)
+
+    # 법정동코드(5자리) 검증
+    la = re.sub(r"\D", "", str(base_lawd_cd or ""))[:5]
+    lb = re.sub(r"\D", "", str(incoming_lawd_cd or ""))[:5]
+    if (not la or la == "11000") and base_address:
+        la_res, _, _ = resolve_lawd_cd(base_address)
+        if la_res != "11000":
+            la = la_res
+    if (not lb or lb == "11000") and incoming_address:
+        lb_res, _, _ = resolve_lawd_cd(incoming_address)
+        if lb_res != "11000":
+            lb = lb_res
+
+    if la and lb and la != "11000" and lb != "11000" and la != lb:
+        msg = (
+            f"[{context}] 법정동코드(LAWD_CD) 불일치로 병합 중단 (case={case_no} item={item_no}): "
+            f"기존={la}({base_address}) != 유입={lb}({incoming_address})"
+        )
+        logger.error("[COMPOSITE_KEY_MERGE_ABORT] %s", msg)
+        raise AuctionMergeIntegrityError(msg)
+
+    # 소재지 핵심 행정구역(시도 / 시군구 / 법정동) 일치 검증
+    if base_address and incoming_address:
+        sido_a, sgg_a, dong_a = _extract_address_region_tokens(base_address)
+        sido_b, sgg_b, dong_b = _extract_address_region_tokens(incoming_address)
+        if sido_a and sido_b and sido_a != sido_b:
+            msg = (
+                f"[{context}] 소재지 시도 불일치로 병합 중단 (case={case_no} item={item_no}): "
+                f"기존='{base_address}'({sido_a}) != 유입='{incoming_address}'({sido_b})"
+            )
+            logger.error("[COMPOSITE_KEY_MERGE_ABORT] %s", msg)
+            raise AuctionMergeIntegrityError(msg)
+        if sgg_a and sgg_b and sgg_a != sgg_b and sgg_a not in sgg_b and sgg_b not in sgg_a:
+            msg = (
+                f"[{context}] 소재지 시군구 불일치로 병합 중단 (case={case_no} item={item_no}): "
+                f"기존='{base_address}'({sgg_a}) != 유입='{incoming_address}'({sgg_b})"
+            )
+            logger.error("[COMPOSITE_KEY_MERGE_ABORT] %s", msg)
+            raise AuctionMergeIntegrityError(msg)
+        if dong_a and dong_b and dong_a != dong_b:
+            msg = (
+                f"[{context}] 소재지 법정동 불일치로 병합 중단 (case={case_no} item={item_no}): "
+                f"기존='{base_address}'({dong_a}) != 유입='{incoming_address}'({dong_b})"
+            )
+            logger.error("[COMPOSITE_KEY_MERGE_ABORT] %s", msg)
+            raise AuctionMergeIntegrityError(msg)
+
+
+def _normalize_property_category(ptype: str, label: str = "") -> str:
+    """물건종류 또는 텍스트 라벨에서 아파트 / 오피스텔 / 다세대(빌라) 핵심 카테고리를 판별합니다."""
+    combined = f"{ptype or ''} {label or ''}".strip()
+    if not combined:
+        return ""
+    if "오피스텔" in combined:
+        return "오피스텔"
+    if any(k in combined for k in ("다세대", "빌라", "연립")):
+        return "다세대(빌라)"
+    if "아파트" in combined or "주상복합" in combined:
+        return "아파트"
+    return ""
+
+
+def is_mixed_complex_or_area_compatible(
+    *,
+    ssot_area_m2: float,
+    ssot_property_type: str = "",
+    candidate_area_m2: Optional[float] = None,
+    candidate_property_type: str = "",
+    candidate_label: str = "",
+    tolerance_m2: float = AREA_MATCH_TOLERANCE_M2,
+) -> Tuple[bool, str]:
+    """
+    주상복합/혼합단지(아파트+오피스텔 공존) 및 외부 시세 매칭 오염을 차단합니다.
+    1) 물건종류(아파트 vs 오피스텔) 불일치 시 매칭 폐기.
+    2) 후보 전용면적이 대법원 SSOT 전용면적과 ±tolerance_m2(기본 ±5㎡) 초과 차이 시 매칭 폐기.
+    """
+    ssot_cat = _normalize_property_category(ssot_property_type)
+    cand_cat = _normalize_property_category(candidate_property_type, candidate_label)
+    if ssot_cat and cand_cat and ssot_cat != cand_cat:
+        return (
+            False,
+            f"혼합단지 물건종류 불일치로 매칭 폐기 (SSOT={ssot_cat} != 외부={cand_cat}, 출처='{candidate_label[:40]}')",
+        )
+
+    eff_cand_area = float(candidate_area_m2 or 0.0)
+    if eff_cand_area <= 0.0 and candidate_label:
+        m_ar = re.search(r"(?<![0-9\.])(\d{1,4}(?:\.\d{1,4})?)\s*(?:㎡|m2|m²)", candidate_label)
+        if m_ar:
+            eff_cand_area = float(m_ar.group(1))
+
+    if ssot_area_m2 > 0.0 and eff_cand_area > 0.0:
+        diff = abs(eff_cand_area - ssot_area_m2)
+        if diff > tolerance_m2 + 1e-6:
+            return (
+                False,
+                f"전용면적 ±{tolerance_m2:.0f}㎡ 허용범위 초과로 매칭 폐기 "
+                f"(SSOT {ssot_area_m2:.2f}㎡ vs 외부 {eff_cand_area:.2f}㎡, 차이 {diff:.2f}㎡)",
+            )
+    return True, ""
 
 
 FULL_BJDONG_CODE_MAP: Dict[Tuple[str, str, str], str] = {
@@ -612,29 +822,129 @@ def extract_original_exclusive_area_m2(
     raw = (text or "").strip()
     if raw:
         explicit_orig_patterns = [
-            r"(?:원\s*전용(?:면적)?|등기(?:부)?상\s*전용(?:면적)?|건축물대장상\s*전용(?:면적)?|전체\s*전용(?:면적)?|전유부분(?:면적)?)\s*[:：\(]?\s*(\d{1,3}(?:\.\d{1,2})?)\s*(?:㎡|m2)",
-            r"(?:전용(?:면적)?|건물(?:면적)?)\s*[:：]?\s*(\d{1,3}(?:\.\d{1,2})?)\s*(?:㎡|m2)\s*중",
-            r"(?<!지분)(?<!매각)전용(?:면적)?\s*[:：]?\s*(\d{1,3}(?:\.\d{1,2})?)\s*(?:㎡|m2)",
+            r"(?:원\s*전용(?:면적)?|등기(?:부)?상\s*전용(?:면적)?|건축물대장상\s*전용(?:면적)?|전체\s*전용(?:면적)?|전유부분(?:면적)?)\s*[:：\(]?\s*(?<![0-9\.])(\d{1,4}(?:\.\d{1,4})?)\s*(?:㎡|m2|m²)",
+            r"(?:전용(?:면적)?|건물(?:면적)?)\s*[:：]?\s*(?<![0-9\.])(\d{1,4}(?:\.\d{1,4})?)\s*(?:㎡|m2|m²)\s*중",
+            r"(?<!지분)(?<!매각)전용(?:면적)?\s*[:：]?\s*(?<![0-9\.])(\d{1,4}(?:\.\d{1,4})?)\s*(?:㎡|m2|m²)",
+            r"(?<!지분)(?<!매각)건물(?:면적)?\s*[:：]?\s*(?<![0-9\.])(\d{1,4}(?:\.\d{1,4})?)\s*(?:㎡|m2|m²)",
         ]
         for pat in explicit_orig_patterns:
             m = re.search(pat, raw)
             if m:
                 val = float(m.group(1))
-                if 10.0 <= val <= 500.0:
-                    return val
+                if 5.0 <= val <= 500.0:
+                    return round(val, 2)
 
         for m in re.finditer(
-            r"(\d{1,3}(?:\.\d{1,2})?)\s*(?:㎡|m2)\s*중\s*(?:지분|[\d\.]+|\d+\s*(?:/|분의)\s*\d+)",
+            r"(?<![0-9\.])(\d{1,4}(?:\.\d{1,4})?)\s*(?:㎡|m2|m²)\s*중\s*(?:지분|[\d\.]+|\d+\s*(?:/|분의)\s*\d+)",
             raw,
         ):
             prefix = raw[max(0, m.start() - 12) : m.start()]
             if any(k in prefix for k in ("대지", "토지", "임야", "전 ", "답 ")):
                 continue
             val = float(m.group(1))
-            if 10.0 <= val <= 500.0:
-                return val
+            if 5.0 <= val <= 500.0:
+                return round(val, 2)
 
     return float(fallback_area_m2 or 0.0)
+
+
+# 법원별 통상 유찰당 저감률 (서울/수도권 북부 20%, 수원/인천/지방 30%)
+REDUCTION_RATE_20_COURT_CODES = frozenset(
+    {"000210", "000211", "000212", "000213", "000214", "000215", "214807", "214804"}
+)
+REDUCTION_RATE_30_COURT_CODES = frozenset(
+    {"000240", "000241", "000250", "000251", "000252", "000253", "000254", "250826"}
+)
+REDUCTION_RATE_30_KEYWORDS: Tuple[str, ...] = (
+    "수원",
+    "성남",
+    "여주",
+    "평택",
+    "안산",
+    "안양",
+    "인천",
+    "부천",
+    "부산",
+    "대구",
+    "대전",
+    "광주",
+    "울산",
+    "청주",
+    "춘천",
+    "창원",
+    "전주",
+    "제주",
+    "포항",
+    "진주",
+    "순천",
+    "천안",
+)
+
+
+def get_court_reduction_rate(
+    court_name: str = "",
+    court_code: str = "",
+    address: str = "",
+) -> float:
+    """
+    관할법원별 통상 유찰당 저감률을 반환합니다.
+    - 서울 5개 법원·의정부(고양/남양주) 등 서울/수도권 기본: 0.20 (20%)
+    - 수원지법(성남·안산·안양·평택·여주), 인천지법(부천) 및 지방 법원: 0.30 (30%)
+    """
+    norm_code = (court_code or "").strip().lstrip("B")
+    cname = (court_name or "").strip()
+    addr = (address or "").strip()
+
+    if norm_code in REDUCTION_RATE_20_COURT_CODES:
+        return 0.20
+    if norm_code in REDUCTION_RATE_30_COURT_CODES:
+        return 0.30
+
+    if any(k in cname for k in ("서울", "의정부", "고양", "남양주")):
+        return 0.20
+    if any(k in cname for k in REDUCTION_RATE_30_KEYWORDS):
+        return 0.30
+
+    if addr:
+        if any(addr.startswith(p) or p in addr for p in ("서울특별시", "서울시", "서울 ")):
+            return 0.20
+        if any(k in addr for k in ("인천", "부산", "대구", "대전", "광주", "울산", "세종", "강원", "충북", "충남", "전북", "전남", "경북", "경남", "제주")):
+            return 0.30
+
+    return 0.20
+
+
+def infer_failed_count_from_ratio(
+    appraisal_price: int,
+    min_bid_price: int,
+    court_name: str = "",
+    court_code: str = "",
+    address: str = "",
+) -> Tuple[int, float]:
+    """
+    최저매각가격 / 감정평가액 비율과 법원별 통상 저감률(20%/30%)로 유찰 횟수를 추정합니다.
+    Returns:
+      (inferred_failed_count, applied_step_reduction_rate)
+    """
+    step_rate = get_court_reduction_rate(
+        court_name=court_name, court_code=court_code, address=address
+    )
+    if appraisal_price <= 0 or min_bid_price <= 0:
+        return 0, step_rate
+
+    ratio = min_bid_price / float(appraisal_price)
+    if ratio >= 0.95:
+        return 0, step_rate
+
+    # 0.78~0.83 구간은 30% 법원이라도 20% 저감 1회 유찰(80%) 케이스이므로 명확히 1회 유찰로 판정
+    if 0.68 <= ratio < 0.95:
+        return 1, (0.20 if ratio >= 0.75 else 0.30)
+
+    keep_factor = 1.0 - step_rate
+    # 20% 저감: 0.80^1=0.80, 0.80^2=0.64, 0.80^3=0.512, 0.80^4=0.4096
+    # 30% 저감: 0.70^1=0.70, 0.70^2=0.49, 0.70^3=0.343, 0.70^4=0.2401
+    est_k = max(1, int(round(math.log(max(ratio, 0.01)) / math.log(keep_factor))))
+    return est_k, step_rate
 
 
 def validate_appraisal_and_min_bid(
@@ -642,6 +952,9 @@ def validate_appraisal_and_min_bid(
     min_bid_price: int,
     bid_deposit: int = 0,
     failed_count: Optional[int] = None,
+    court_name: str = "",
+    court_code: str = "",
+    address: str = "",
 ) -> Dict[str, Any]:
     """감정평가액, 최저매각가격, 매수신청보증금, 유찰횟수의 정합성을 검증·보정합니다."""
     warnings: list[str] = []
@@ -697,25 +1010,45 @@ def validate_appraisal_and_min_bid(
     if app_p > 0 and min_p > app_p:
         min_p = app_p
 
+    failed_count_corrected = False
+    failed_count_warning = ""
     if app_p > 0 and min_p > 0:
         ratio = min_p / float(app_p)
+        ratio_inferred, step_rate = infer_failed_count_from_ratio(
+            appraisal_price=app_p,
+            min_bid_price=min_p,
+            court_name=court_name,
+            court_code=court_code,
+            address=address,
+        )
         if failed_count is None:
-            if ratio >= 0.95:
-                inferred_failed = 0
-            elif ratio >= 0.68:
-                inferred_failed = 1
-            elif ratio >= 0.48:
-                inferred_failed = 2
-            elif ratio >= 0.34:
-                inferred_failed = 3
-            else:
-                inferred_failed = 4
+            inferred_failed = ratio_inferred
+        elif failed_count <= 0 and ratio < 0.95:
+            # 법원 원본 유찰 횟수가 0(또는 누락)이나 최저가/감정가 비율이 95% 미만이면 저감률 기반 교차 검증 보정
+            inferred_failed = max(1, ratio_inferred)
+            failed_count_corrected = True
+            failed_count_warning = (
+                f"유찰 횟수 불일치 자동 보정: 원본 0회 표기이나 최저가/감정가 비율이 "
+                f"{ratio * 100:.1f}%({int(round(step_rate * 100))}% 저감 기준)로 "
+                f"{inferred_failed}회 유찰 ({inferred_failed + 1}차 진행)로 보정"
+            )
+            warnings.append(failed_count_warning)
         else:
+            # 법원 원본 유찰 횟수(>=1)를 우선 신뢰하되, 명백한 저감률 불일치만 교정/경고
             inferred_failed = failed_count
             if inferred_failed == 1 and 0.46 <= ratio <= 0.66:
                 inferred_failed = 2
-            elif inferred_failed == 1 and ratio >= 0.98:
-                warnings.append("1회 유찰 사건이나 최저가가 감정가의 100%로 파싱되어 저감률 확인 필요")
+                failed_count_corrected = True
+                failed_count_warning = (
+                    f"유찰 횟수 불일치 자동 보정: 원본 1회 표기이나 최저가/감정가 비율이 "
+                    f"{ratio * 100:.1f}%로 2회 유찰 (3차 진행)로 보정"
+                )
+                warnings.append(failed_count_warning)
+            elif inferred_failed >= 1 and ratio >= 0.98:
+                failed_count_warning = (
+                    f"{inferred_failed}회 유찰 사건이나 최저가가 감정가의 {ratio * 100:.1f}%로 파싱되어 저감률 확인 필요"
+                )
+                warnings.append(failed_count_warning)
     else:
         inferred_failed = failed_count or 0
 
@@ -727,6 +1060,8 @@ def validate_appraisal_and_min_bid(
         "min_bid_price": min_p,
         "bid_deposit": dep_p,
         "failed_count": inferred_failed,
+        "failed_count_corrected": failed_count_corrected,
+        "failed_count_warning": failed_count_warning,
         "min_bid_ratio_pct": round((min_p / max(app_p, 1)) * 100.0, 1),
         "validation_warnings": warnings,
     }

@@ -271,6 +271,7 @@
             <option value="300000000">3억 이하</option>
             <option value="500000000">5억 이하</option>
             <option value="800000000">8억 이하</option>
+            <option value="lt:1000000000">10억 미만</option>
             <option value="1200000000">12억 이하</option>
             <option value="2000000000">20억 이하</option>
           </select>
@@ -1201,10 +1202,20 @@
               <span>📐 20평 이하 제외</span>
             </label>
           </div>
-          <div class="flex items-center gap-1.5 w-full sm:w-auto">
+          <div class="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+            <select id="am-filter-max-price" onchange="applyAllMapFilters()"
+              class="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-xs font-semibold text-amber-200 focus:outline-none focus:border-purple-500">
+              <option value="">💰 금액 전체 (최저가)</option>
+              <option value="300000000">💰 3억 미만</option>
+              <option value="500000000">💰 5억 미만</option>
+              <option value="700000000">💰 7억 미만</option>
+              <option value="1000000000">💰 10억 미만</option>
+              <option value="1500000000">💰 15억 미만</option>
+              <option value="2000000000">💰 20억 미만</option>
+            </select>
             <input type="text" id="am-filter-q" placeholder="주소·단지명·사건번호 검색"
               oninput="applyAllMapFilters()"
-              class="w-full sm:w-64 rounded-lg bg-slate-900 border border-slate-700 px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-purple-500">
+              class="flex-1 sm:flex-none sm:w-56 rounded-lg bg-slate-900 border border-slate-700 px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-purple-500">
           </div>
         </div>
       </div>
@@ -1745,9 +1756,10 @@
     <!-- 매물 카드 리스트 -->
     <section class="space-y-6" id="property-list">
       {% for p in all_props %}
+      {% set _is_hard_blocked = p.is_share_sale or p.is_share_auction or p.area_verification_status in ('AREA_UNVERIFIED', 'AREA_SANITY_CHECK_FAILED') or (not p.sanity_check_passed) %}
       <article
         id="prop-card-{{ p.case_no }}"
-        class="property-card rounded-2xl border {% if p.is_attractive %}border-emerald-500/40 bg-slate-900/90{% else %}border-rose-500/40 bg-slate-900/50 hidden{% endif %} p-6 space-y-5 transition"
+        class="property-card rounded-2xl border {% if p.is_attractive %}border-emerald-500/40 bg-slate-900/90{% elif _is_hard_blocked %}border-rose-500/50 bg-slate-900/60 hidden{% else %}border-slate-700/80 bg-slate-900/70 hidden{% endif %} p-6 space-y-5 transition"
         data-case-no="{{ p.case_no }}"
         data-attractive="{{ 'true' if p.is_attractive else 'false' }}"
         data-redev="{{ 'true' if (p.is_attractive and p.asil.is_redev_zone) else 'false' }}"
@@ -1762,9 +1774,17 @@
               <span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
                 ✅ 매력 매물 선정 ({{ p.attractiveness_score }}점)
               </span>
-              {% else %}
+              {% elif p.is_share_sale or p.is_share_auction %}
               <span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40">
-                🚫 필터 제외 대상 ({{ p.attractiveness_score }}점)
+                🚫 지분매각 제외 ({{ p.attractiveness_score }}점)
+              </span>
+              {% elif p.area_verification_status in ('AREA_UNVERIFIED', 'AREA_SANITY_CHECK_FAILED') or not p.sanity_check_passed %}
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40">
+                ⏸️ 검증 보류 ({{ p.attractiveness_score }}점)
+              </span>
+              {% else %}
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-sky-500/15 text-sky-300 border border-sky-500/35">
+                📋 분석 완료 · 체크포인트 확인 ({{ p.attractiveness_score }}점)
               </span>
               {% endif %}
               {% if p.is_share_auction %}
@@ -1807,7 +1827,17 @@
               {% endif %}
             </div>
             <p class="text-xs text-slate-400">
-              전용면적 <strong>{{ p.exclusive_area_m2 }}㎡</strong> (약 {{ (p.exclusive_area_m2 / 3.3058) | round(1) }}평) · 대지권 <strong>{{ p.land_share_m2 }}㎡</strong>
+              {% if p.exclusive_area_m2 > 0 %}
+              전용면적 <strong>{{ p.exclusive_area_m2 }}㎡</strong> (약 {{ (p.exclusive_area_m2 / 3.3058) | round(1) }}평)
+              {% else %}
+              전용면적 <strong class="text-rose-400">미확인 (AREA_UNVERIFIED)</strong>
+              {% endif %}
+              · 대지권
+              {% if p.land_share_m2 > 0 %}
+              <strong>{{ p.land_share_m2 }}㎡</strong>
+              {% else %}
+              <strong class="text-amber-300">미확인 (표제부 확인 필요)</strong>
+              {% endif %}
             </p>
           </div>
 
@@ -1826,6 +1856,8 @@
                 <p class="text-[11px] text-emerald-300 font-semibold">🎯 추천 입찰가(적정)</p>
                 {% if p.is_share_sale or p.is_share_auction %}
                 <p class="text-xs font-extrabold text-rose-400 mt-1">🚫 제외 (지분매각)</p>
+                {% elif p.area_verification_status in ('AREA_UNVERIFIED', 'AREA_SANITY_CHECK_FAILED') or not p.sanity_check_passed %}
+                <p class="text-xs font-extrabold text-rose-400 mt-1">⏸️ 보류 (면적·이상치 검증)</p>
                 {% elif p.recommendation %}
                 <p class="text-base font-extrabold text-emerald-400">{{ p.recommendation.optimal_bid | eok_man }}</p>
                 {% else %}
@@ -1847,14 +1879,25 @@
           </div>
         </div>
 
-        <!-- 탈락 사유 표시 (필터 제외 매물인 경우) -->
-        {% if not p.is_attractive %}
+        <!-- P0 최우선 경고 배너: 전용면적 미검증 / 평당가 이상치 -->
+        {% if p.area_verification_status in ('AREA_UNVERIFIED', 'AREA_SANITY_CHECK_FAILED') %}
+        <div class="rounded-xl bg-rose-950/75 border-2 border-rose-500/80 p-3.5 text-xs text-rose-100 space-y-1">
+          <p class="font-extrabold text-rose-300">
+            🚨 [P0 최우선 경고 · {{ p.area_verification_status }}] 면적 이상치/미검증으로 시세·관리비·입찰가 자동 계산 보류
+          </p>
+          <p class="text-rose-200">{{ p.area_verification_warning or (p.sanity_warnings[0] if p.sanity_warnings else '건축물대장·등기부 표제부 재조회 또는 수동 확인이 필요합니다.') }}</p>
+        </div>
+        {% endif %}
+
+        <!-- 분석 체크포인트 / 제외 사유 표시 -->
+        {% if not p.is_attractive and p.rejection_reasons %}
+        {% if _is_hard_blocked %}
         <div class="rounded-xl bg-rose-950/40 border border-rose-500/40 p-3.5 text-xs text-rose-200 space-y-1">
           <p class="font-bold text-rose-300">
             {% if p.is_share_sale or p.is_share_auction %}
             🚫 [EXCLUDED_SHARE_SALE] 지분매각(공유지분) 원천 제외 — 점수 계산 · 추천 입찰가 · 대출/126% 시뮬레이션 차단
             {% else %}
-            🚫 핵심 조건 미충족으로 자동 제외된 사유:
+            ⏸️ 데이터 검증 보류 사유 (재확인 필요):
             {% endif %}
           </p>
           <ul class="list-disc list-inside space-y-0.5">
@@ -1869,6 +1912,24 @@
           </p>
           {% endif %}
         </div>
+        {% else %}
+        <div class="rounded-xl bg-slate-900/90 border border-slate-700/80 border-l-4 border-l-sky-400/80 p-3.5 text-xs text-slate-200 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <p class="font-bold text-sky-300">📋 정밀분석 체크포인트 (입찰 전 참고 사항)</p>
+            <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+              분석 정상 완료 · {{ p.rejection_reasons | length }}건 확인 권장
+            </span>
+          </div>
+          <ul class="space-y-1">
+            {% for reason in p.rejection_reasons %}
+            <li class="flex items-start gap-2 text-slate-300">
+              <span class="text-sky-400 mt-0.5 shrink-0">•</span>
+              <span>{{ reason | replace('⚠️ ', '') | replace('⚠️', '') }}</span>
+            </li>
+            {% endfor %}
+          </ul>
+        </div>
+        {% endif %}
         {% endif %}
 
         <!-- 핵심 필터 조건 검증 (임차인 없음 / 소유자 거주 중 / 권리상 하자 없음 / 미납 관리비) -->
@@ -1932,6 +1993,11 @@
               <p class="text-xs text-slate-400">
                 범위: {{ p.molit.min_deal_price | eok_man }} ~ {{ p.molit.max_deal_price | eok_man }} ({{ p.molit.recent_trend }})
               </p>
+              {% if (p.molit.jeonse_tx_count | default(0)) > 0 %}
+              <p class="text-[11px] text-cyan-300/90 font-medium">
+                🏠 순수 전세 실거래 {{ p.molit.jeonse_tx_count }}건 · 평균 {{ ((p.molit.jeonse_new_contract_avg | default(0)) or (p.molit.jeonse_avg_deposit | default(0))) | eok_man }}
+              </p>
+              {% endif %}
             </div>
 
             <!-- ③ 아실 -->
@@ -1946,14 +2012,29 @@
               <p class="text-xs text-slate-400">{{ p.asil.asil_case_summary }}</p>
             </div>
 
-            <!-- ④ 부동산플래닛 -->
-            <div class="rounded-xl bg-slate-950/90 border border-slate-800 p-3.5 space-y-1">
-              <div class="flex items-center justify-between">
-                <span class="text-xs font-bold text-teal-300">④ 부동산플래닛 (건물 연식)</span>
+            <!-- ④ 부동산플래닛 · 건축물대장 · K-apt -->
+            {% set _is_viol = p.bdsplanet.is_violation_building | default(false) %}
+            {% set _heat = p.bdsplanet.heating_type | default('') %}
+            {% set _pph = p.bdsplanet.parking_per_household | default(0) %}
+            {% set _kapt_fee = p.bdsplanet.kapt_monthly_common_mgmt_fee | default(0) %}
+            <div class="rounded-xl bg-slate-950/90 border {% if _is_viol %}border-rose-500/70{% else %}border-slate-800{% endif %} p-3.5 space-y-1">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs font-bold text-teal-300">④ 건물 연식 · 대장 · K-apt</span>
+                {% if _is_viol %}
+                <span class="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[10px] font-bold border border-rose-500/50">🚨 위반건축물</span>
+                {% else %}
                 <span class="text-[11px] text-teal-400">사용승인 {{ p.bdsplanet.approval_date }}</span>
+                {% endif %}
               </div>
               <p class="text-base font-bold text-white">준공 {{ p.bdsplanet.building_age_years }}년차 ({{ p.bdsplanet.built_year }}년식)</p>
               <p class="text-xs text-slate-400">{{ p.bdsplanet.age_condition_grade }} · 총 {{ p.bdsplanet.total_floors }}층 ({{ p.bdsplanet.structure_type }})</p>
+              {% if _heat or _pph > 0 or _kapt_fee > 0 %}
+              <p class="text-[11px] text-teal-300/85">
+                {% if _heat %}{{ _heat }}{% endif %}
+                {% if _pph > 0 %}{% if _heat %} · {% endif %}주차 {{ "%.2f"|format(_pph) }}대/세대{% endif %}
+                {% if _kapt_fee > 0 %}{% if _heat or _pph > 0 %} · {% endif %}K-apt 공용 {{ (_kapt_fee // 10000) }}만/월{% endif %}
+              </p>
+              {% endif %}
             </div>
 
             <!-- ⑤ 공시가격알리미 -->
@@ -3435,11 +3516,22 @@
         </div>
       `).join('');
 
-      const attrBadge = p.is_share_auction
+      const isAreaBlocked = (
+        p.area_verification_status === 'AREA_UNVERIFIED'
+        || p.area_verification_status === 'AREA_SANITY_CHECK_FAILED'
+      );
+      const isHardBlocked = Boolean(
+        p.is_share_sale || p.is_share_auction || isAreaBlocked || p.sanity_check_passed === false
+      );
+      const reasonCount = (p.rejection_reasons && p.rejection_reasons.length) ? p.rejection_reasons.length : 0;
+
+      const attrBadge = (p.is_share_sale || p.is_share_auction)
         ? `<span class="px-2.5 py-0.5 rounded-full text-xs font-extrabold bg-red-600/30 text-red-200 border border-red-500/60">🚨 지분매각(공유지분 · 대출/전세 불가 · ${p.attractiveness_score}점)</span>`
-        : (p.is_attractive
-            ? `<span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">✅ 매력 매물 선정 (${p.attractiveness_score}점)</span>`
-            : `<span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40">🚫 조건 미충족 주의 (${p.attractiveness_score}점)</span>`);
+        : isHardBlocked
+          ? `<span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40">⏸️ 면적·이상치 검증 보류</span>`
+          : (p.is_attractive
+              ? `<span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">✅ 매력 매물 선정 (${p.attractiveness_score}점)</span>`
+              : `<span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-sky-500/15 text-sky-300 border border-sky-500/35">📋 정밀분석 완료 · 체크포인트 ${reasonCount}건 (${p.attractiveness_score}점)</span>`);
 
       const shareWarningHtml = p.is_share_auction
         ? `<div class="rounded-xl bg-red-950/60 border-2 border-red-500/60 p-3.5 text-xs text-red-100 space-y-1">
@@ -3449,12 +3541,31 @@
            </div>`
         : '';
 
-      const rejectionHtml = (!p.is_attractive && p.rejection_reasons && p.rejection_reasons.length > 0)
-        ? `<div class="rounded-xl bg-rose-950/40 border border-rose-500/40 p-3 text-xs text-rose-200">
-             <p class="font-bold text-rose-300 mb-1">⚠️ 핵심 필터 주의/제외 사유:</p>
-             <ul class="list-disc list-inside space-y-0.5">${p.rejection_reasons.map(r => `<li>${r}</li>`).join('')}</ul>
-           </div>`
+      const cleanCheckpointText = (txt) => String(txt || '').replace(/^\s*(?:⚠️|🚫)\s*/g, '').trim();
+      const nonDuplicateReasons = (p.rejection_reasons || []).filter(r =>
+        !(isAreaBlocked && (String(r).includes('AREA_UNVERIFIED') || String(r).includes('AREA_SANITY_CHECK_FAILED')))
+      );
+
+      const rejectionHtml = (!p.is_attractive && nonDuplicateReasons.length > 0)
+        ? (isHardBlocked
+            ? `<div class="rounded-xl bg-rose-950/40 border border-rose-500/40 p-3 text-xs text-rose-200 space-y-1">
+                 <p class="font-bold text-rose-300">⏸️ 분석 보류/제외 사유 (확인 필요):</p>
+                 <ul class="list-disc list-inside space-y-0.5">${nonDuplicateReasons.map(r => `<li>${chEscape(r)}</li>`).join('')}</ul>
+               </div>`
+            : `<div class="rounded-xl bg-slate-900/90 border border-slate-700/80 border-l-4 border-l-sky-400/80 p-3.5 text-xs text-slate-200 space-y-2">
+                 <div class="flex flex-wrap items-center justify-between gap-2">
+                   <p class="font-bold text-sky-300">📋 정밀분석 체크포인트 (입찰 전 확인 권장)</p>
+                   <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">분석 정상 완료 · ${nonDuplicateReasons.length}건 참고</span>
+                 </div>
+                 <ul class="space-y-1">${nonDuplicateReasons.map(r => `<li class="flex items-start gap-2 text-slate-300"><span class="text-sky-400 mt-0.5 shrink-0">•</span><span>${chEscape(cleanCheckpointText(r))}</span></li>`).join('')}</ul>
+               </div>`)
         : '';
+
+      const cardBorderClass = p.is_attractive
+        ? 'border-emerald-500/50 bg-slate-950/90'
+        : isHardBlocked
+          ? 'border-rose-500/60 bg-slate-950/90'
+          : 'border-sky-500/35 bg-slate-950/90';
 
       panel.innerHTML = `
         <div class="space-y-4">
@@ -3469,7 +3580,7 @@
           ${shareWarningHtml}
 
           <!-- 분석된 매물 상세 결과 카드 -->
-          <div class="rounded-2xl border-2 ${p.is_attractive ? 'border-emerald-500/50 bg-slate-950/90' : 'border-rose-500/50 bg-slate-950/90'} p-5 space-y-4">
+          <div class="rounded-2xl border-2 ${cardBorderClass} p-5 space-y-4">
             <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 border-b border-slate-800 pb-4">
               <div class="space-y-1.5">
                 <div class="flex flex-wrap items-center gap-2">
@@ -3483,7 +3594,7 @@
                   <h3 class="text-lg md:text-xl font-extrabold text-white">${p.address}</h3>
                   ${p.address ? `<a href="${buildKakaoMapUrl(p.address)}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-yellow-500/15 hover:bg-yellow-500/30 border border-yellow-500/40 text-xs font-semibold text-yellow-200 whitespace-nowrap transition">🗺️ 카카오맵 ↗</a>` : ''}
                 </div>
-                <p class="text-xs text-slate-400">전용면적 <strong>${p.exclusive_area_m2}㎡</strong> (약 ${pyeong}평) · 대지권 <strong>${p.land_share_m2}㎡</strong></p>
+                <p class="text-xs text-slate-400">전용면적 <strong>${p.exclusive_area_m2 > 0 ? p.exclusive_area_m2 + '㎡ (약 ' + pyeong + '평)' : '미확인 (AREA_UNVERIFIED)'}</strong> · 대지권 <strong>${p.land_share_m2 > 0 ? p.land_share_m2 + '㎡' : '미확인 (표제부 확인 필요)'}</strong></p>
               </div>
 
               <div class="flex flex-col gap-2 min-w-[320px]">
@@ -3498,7 +3609,7 @@
                   </div>
                   <div>
                     <p class="text-[11px] text-emerald-300 font-semibold">🎯 추천 입찰가(적정)</p>
-                    <p class="text-base font-extrabold ${rec ? 'text-emerald-400' : 'text-rose-400'}">${rec ? formatEokManJs(rec.optimal_bid) : '🚫 제외(지분매각)'}</p>
+                    <p class="text-base font-extrabold ${rec ? 'text-emerald-400' : 'text-rose-400'}">${rec ? formatEokManJs(rec.optimal_bid) : ((p.is_share_sale || p.is_share_auction) ? '🚫 제외(지분매각)' : '⏸️ 보류(면적·이상치)')}</p>
                   </div>
                 </div>
                 <div class="flex items-center gap-2">
@@ -3513,6 +3624,13 @@
                 </div>
               </div>
             </div>
+
+            ${(p.area_verification_status === 'AREA_UNVERIFIED' || p.area_verification_status === 'AREA_SANITY_CHECK_FAILED') ? `
+            <div class="rounded-xl bg-rose-950/75 border-2 border-rose-500/80 p-3.5 text-xs text-rose-100 space-y-1">
+              <p class="font-extrabold text-rose-300">🚨 [P0 최우선 경고 · ${p.area_verification_status}] 면적 이상치/미검증으로 시세·관리비·입찰가 자동 계산 보류</p>
+              <p class="text-rose-200">${chEscape(p.area_verification_warning || ((p.sanity_warnings && p.sanity_warnings[0]) || '건축물대장·등기부 표제부 재조회 또는 수동 확인 필요'))}</p>
+            </div>
+            ` : ''}
 
             ${rejectionHtml}
 
@@ -3591,11 +3709,16 @@
                 <span class="text-base font-extrabold text-emerald-400 ml-1">+${formatEokManJs(rec.expected_net_profit)}</span>
               </div>
             </div>
-            ` : `
+            ` : (p.is_share_sale || p.is_share_auction) ? `
             <div class="rounded-xl bg-rose-950/35 border border-rose-500/50 p-3.5 text-xs text-rose-200 space-y-1">
               <p class="font-extrabold text-rose-300">🚫 [EXCLUDED_SHARE_SALE] 지분매각(공유지분) 원천 제외</p>
               <p>점수 계산·추천 입찰가 산출 및 일반 주담대·정책대출·전세보증보험(126%) 시뮬레이션이 원천 차단되었습니다. (원 전용면적 ${p.original_exclusive_area_m2 || p.exclusive_area_m2}㎡ 보존)</p>
               ${p.share_sale_snippet ? `<p class="text-[11px] text-rose-300/85">📎 감지 스니펫: <code>${chEscape(p.share_sale_snippet)}</code></p>` : ''}
+            </div>
+            ` : `
+            <div class="rounded-xl bg-rose-950/50 border border-rose-500/60 p-3.5 text-xs text-rose-200 space-y-1">
+              <p class="font-extrabold text-rose-300">🚨 [${p.area_verification_status || 'SANITY_CHECK_FAILED'}] 면적·이상치 검증 실패 — 시세·관리비·추천 입찰가 산출 보류</p>
+              <p>${chEscape(p.area_verification_warning || ((p.sanity_warnings && p.sanity_warnings[0]) || '법원 매각물건명세서·건축물대장·등기부 표제부 재확인이 필요합니다.'))}</p>
             </div>
             `}
           </div>
@@ -5276,6 +5399,7 @@
       const onlyLarge = document.getElementById('am-filter-large')?.checked || false;
       const onlyStation = document.getElementById('am-filter-station')?.checked || false;
       const excludeUnder20Py = document.getElementById('am-filter-exclude-under-20py')?.checked || false;
+      const maxPrice = parseInt(document.getElementById('am-filter-max-price')?.value || '0', 10) || 0;
       const q = (document.getElementById('am-filter-q')?.value || '').trim().toLowerCase();
       const minHH = {{ stats.large_apt_min_households }};
 
@@ -5285,6 +5409,7 @@
         if (onlyLarge && (it.household_count || 0) < minHH) return false;
         if (onlyStation && !it.is_station_area) return false;
         if (excludeUnder20Py && (Number(it.pyeong) || 0) <= 20) return false;
+        if (maxPrice > 0 && (Number(it.min_bid_price) || 0) >= maxPrice) return false;
         if (q) {
           const hay = `${it.address} ${it.case_no} ${it.property_type} ${it.court_name} ${it.nearest_station_name || ''}`.toLowerCase();
           if (!hay.includes(q)) return false;
@@ -6064,7 +6189,9 @@
 
     function getFilteredCuratedItems() {
       const typeFilter = document.getElementById('cur-filter-type')?.value || 'all';
-      const maxPrice = parseInt(document.getElementById('cur-filter-price')?.value || '0', 10) || 0;
+      const rawPriceVal = String(document.getElementById('cur-filter-price')?.value || '').trim();
+      const isStrictLtPrice = rawPriceVal.startsWith('lt:');
+      const maxPrice = parseInt(rawPriceVal.replace(/^lt:/, '') || '0', 10) || 0;
       const sortKey = document.getElementById('cur-sort')?.value || 'grade_score';
       const onlyClean = document.getElementById('cur-filter-clean')?.checked || false;
       const onlyStation = document.getElementById('cur-filter-station')?.checked || false;
@@ -6080,7 +6207,10 @@
         if (curatedState.theme === 'gyeonggi' && !it.is_gyeonggi) return false;
         if (curatedState.theme === 'soon_14d' && !it.is_soon_14d) return false;
         if (typeFilter !== 'all' && it.type_group !== typeFilter) return false;
-        if (maxPrice > 0 && it.min_bid_price > maxPrice) return false;
+        if (maxPrice > 0) {
+          const pVal = Number(it.min_bid_price) || 0;
+          if (isStrictLtPrice ? pVal >= maxPrice : pVal > maxPrice) return false;
+        }
         if (onlyClean && !it.is_clean) return false;
         if (onlyStation && !it.is_station_area) return false;
         if (q) {

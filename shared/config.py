@@ -34,6 +34,9 @@ class Settings:
     # Optional Open API Keys
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
     MOLIT_API_KEY: str = os.getenv("MOLIT_API_KEY", "").strip()
+    # 공공데이터포털 별도 키가 필요한 경우 개별 지정 가능 (미지정 시 MOLIT_API_KEY 공용 사용)
+    BUILDING_REGISTRY_API_KEY: str = os.getenv("BUILDING_REGISTRY_API_KEY", "").strip()
+    KAPT_API_KEY: str = os.getenv("KAPT_API_KEY", "").strip()
     KAKAO_JS_KEY: str = os.getenv("KAKAO_JS_KEY", "").strip()
     KAKAO_REST_API_KEY: str = os.getenv("KAKAO_REST_API_KEY", "").strip()
 
@@ -88,6 +91,12 @@ class Settings:
     # 500세대 이상 중·대단지 아파트 경매 전용 알림 임계값
     LARGE_APT_MIN_HOUSEHOLDS: int = int(os.getenv("LARGE_APT_MIN_HOUSEHOLDS", "500"))
 
+    # 정기리포트 꿀매물 TOP 10 선정 기본 조건 (서울 · 대단지 선호 · 최저가 12억 이하 · 공급 20평대↑)
+    HONEY_TOP10_LIMIT: int = int(os.getenv("HONEY_TOP10_LIMIT", "10"))
+    HONEY_TOP10_MAX_MIN_BID: int = int(os.getenv("HONEY_TOP10_MAX_MIN_BID", "1200000000"))
+    HONEY_TOP10_MIN_AREA_M2: float = float(os.getenv("HONEY_TOP10_MIN_AREA_M2", "49.0"))
+    HONEY_TOP10_PREFERRED_CITY: str = os.getenv("HONEY_TOP10_PREFERRED_CITY", "서울").strip()
+
     # Collector Worker & DB Trigger Queue Configuration
     COLLECTOR_POLL_INTERVAL_SEC: float = float(os.getenv("COLLECTOR_POLL_INTERVAL_SEC", "2.0"))
     COLLECTOR_HEARTBEAT_INTERVAL_SEC: float = float(os.getenv("COLLECTOR_HEARTBEAT_INTERVAL_SEC", "15.0"))
@@ -104,7 +113,15 @@ class Settings:
     COURTAUCTION_BASE_URL: str = os.getenv("COURTAUCTION_BASE_URL", "").strip().rstrip("/")
     DISCO_BASE_URL: str = os.getenv("DISCO_BASE_URL", "").strip().rstrip("/")
     MOLIT_RT_BASE_URL: str = os.getenv("MOLIT_RT_BASE_URL", "").strip().rstrip("/")
-    MOLIT_API_BASE_URL: str = os.getenv("MOLIT_API_BASE_URL", "").strip().rstrip("/")
+    MOLIT_END_POINT: str = os.getenv("MOLIT_END_POINT", "").strip().rstrip("/")
+    MOLIT_API_BASE_URL: str = (
+        os.getenv("MOLIT_API_BASE_URL", "").strip().rstrip("/")
+        or (
+            os.getenv("MOLIT_END_POINT", "").strip().rstrip("/").rsplit("/RTMSDataSvc", 1)[0]
+            if "/RTMSDataSvc" in os.getenv("MOLIT_END_POINT", "")
+            else os.getenv("MOLIT_END_POINT", "").strip().rstrip("/")
+        )
+    )
     ASIL_BASE_URL: str = os.getenv("ASIL_BASE_URL", "").strip().rstrip("/")
     BDSPLANET_BASE_URL: str = os.getenv("BDSPLANET_BASE_URL", "").strip().rstrip("/")
     REALTYPRICE_BASE_URL: str = os.getenv("REALTYPRICE_BASE_URL", "").strip().rstrip("/")

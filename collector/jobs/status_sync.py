@@ -417,9 +417,11 @@ def sync_searched_cases_auction_status(
     init_db()
     all_props = load_all_properties(attractive_only=False)
     history = load_winning_history()
+    from shared.auction_utils import make_auction_composite_key
+
     today_str = date.today().isoformat()
     existing_searched_keys = {
-        (normalize_case_no(r.case_no), int(r.item_no or 1))
+        make_auction_composite_key(r.court_code, r.case_no, int(r.item_no or 1), r.court_name)
         for r in load_case_search_history()
     }
 
@@ -446,7 +448,10 @@ def sync_searched_cases_auction_status(
                 "대법원 공식" in (p.asil.asil_case_summary or "")
                 or "대법원 공식" in (p.naver_land.verification_source or "")
             )
-            is_in_search_history = (norm_c, int(p.item_no or 1)) in existing_searched_keys
+            is_in_search_history = (
+                make_auction_composite_key(p.court_code, norm_c, int(p.item_no or 1), p.court_name)
+                in existing_searched_keys
+            )
             if is_official_live_row and not target_norm and not is_in_search_history:
                 if p.winning_bid_price or p.status in ("낙찰", "종료(취하·기각)", "기일경과(종료)"):
                     continue

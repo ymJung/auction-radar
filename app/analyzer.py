@@ -5,6 +5,9 @@ from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 from app.config import settings
 from app.models import (
+    AREA_STATUS_SANITY_FAILED,
+    AREA_STATUS_UNVERIFIED,
+    AREA_STATUS_VERIFIED,
     FILTER_STATUS_ACTIVE,
     FILTER_STATUS_EXCLUDED_SHARE_SALE,
     AuctionProperty,
@@ -112,6 +115,271 @@ NEWBORN_SPECIAL_LOAN_CAP_WON = 400_000_000
 POLICY_MORTGAGE_PRICE_CAP_WON = 600_000_000
 
 WINTER_HEATING_MONTHS = frozenset({11, 12, 1, 2, 3})
+WINTER_HEATING_SURCHARGE_STANDARD = 0.30   # 보수적 동절기(11~3월) 난방비 할증 기본 +30%
+WINTER_HEATING_SURCHARGE_LARGE = 0.35      # 전용 85㎡ 초과 대형 평형 동절기 할증 +35%
+MGMT_FEE_ESTIMATE_BADGE = "※ 면적 기준 추정치(실조회 필요)"
+MGMT_FEE_UNVERIFIED_AREA_HOLD_MSG = "면적 미검증으로 추정 보류 (관리사무소 실조회 필요)"
+MARKET_UNVERIFIED_STATUS = "시세 미검증"
+MARKET_VERIFIED_STATUS = "검증 완료"
+MARKET_VERIFICATION_WARNING = "⚠️ 시세 검증 필요"
+
+ESTIMATED_PRICE_BANNER = "⚠️ 실거래 API 미연동 추정치 기반 — 실제 입찰가 산정 불가"
+ESTIMATED_PRICE_KEYWORDS: Tuple[str, ...] = (
+    "미연동",
+    "추정치",
+    "감정가기준추정",
+    "감정가 기준 추정",
+    "미조회",
+    "시세 미검증",
+    "매칭 폐기",
+)
+CLOSED_STATUS_KEYWORDS: Tuple[str, ...] = (
+    "낙찰",
+    "매각",
+    "종료",
+    "종결",
+    "취하",
+    "기각",
+    "각하",
+    "취소",
+    "변경",
+    "정지",
+    "연기",
+)
+JEONSE_REFERENCE_RATIOS: Tuple[Tuple[float, str], ...] = (
+    (0.50, "전세가율 50% (보수적/구축)"),
+    (0.60, "전세가율 60% (중립)"),
+    (0.65, "전세가율 65% (낙관적)"),
+)
+
+
+def get_ssot_exclusive_area_m2(prop: AuctionProperty) -> float:
+    """
+    전용면적의 단일 진실 공급원(SSOT: 대법원 경매 물건상세·현황조사서·등기부·건물내역)을 반환합니다.
+    외부 시세/단지 매칭의 오매칭 면적이 대출 요건(예: 신생아 특례 85㎡ 이하)을 오염시키지 않도록 보호합니다.
+    """
+    if getattr(prop, "ssot_exclusive_area_m2", 0.0) and prop.ssot_exclusive_area_m2 > 0:
+        return float(prop.ssot_exclusive_area_m2)
+    if getattr(prop, "original_exclusive_area_m2", 0.0) and prop.original_exclusive_area_m2 > 0:
+        return float(prop.original_exclusive_area_m2)
+    return float(prop.exclusive_area_m2 or 0.0)
+
+
+def estimate_fallback_monthly_mgmt_fee(
+    exclusive_area_m2: float,
+    kapt_monthly_avg_fee: Optional[int] = None,
+) -> Tuple[int, str, bool]:
+    """
+    현황조사서·관리사무소 실조회 값이 없을 때 사용하는 월평균 관리비 fallback 추정치를 산출합니다.
+    - K-apt 단지 평균값이 제공되면 최우선 사용 (is_area_estimated=False).
+    - 미제공 시 고정값(15만원) 대신 전용면적 비례 구간(60㎡ 이하 / 60~85㎡ / 85㎡ 초과) 기반으로 산출합니다.
+
+    Returns:
+      (monthly_fee_won, basis_label, is_area_estimated)
+    """
+    if kapt_monthly_avg_fee is not None and int(kapt_monthly_avg_fee) > 0:
+        return int(round(int(kapt_monthly_avg_fee), -3)), "K-apt 단지 평균", False
+
+    area = float(exclusive_area_m2 or 0.0)
+    if area <= 0.0:
+        return 220_000, "기본 면적 추정", True
+    if area <= 60.0:
+        fee = max(160_000, int(round(area * 3_300, -4)))
+        return fee, f"소형(60㎡ 이하 · {area:.1f}㎡ 비례)", True
+    if area <= 85.0:
+        fee = max(230_000, int(round(area * 3_400, -4)))
+        return fee, f"중형(60~85㎡ · {area:.1f}㎡ 비례)", True
+    fee = max(330_000, int(round(area * 3_800, -4)))
+    return fee, f"대형(85㎡ 초과 · {area:.1f}㎡ 비례)", True
+
+
+def filter_active_recommended_properties(
+    props: List[AuctionProperty],
+    reference_date: Optional[date] = None,
+) -> List[AuctionProperty]:
+    """
+    활성 추천 목록('✅ 선정') 하드 필터링:
+    - 매각기일이 기준일 이전(경과)이거나 진행상태가 매각/낙찰/종결/취하/정지/기각 등인 종료 사건 제외
+    - 지분매각(EXCLUDED_SHARE_SALE) 및 is_attractive=False 사건 제외
+    """
+    active: List[AuctionProperty] = []
+    for p in props:
+        if p.is_share_sale or p.is_share_auction or p.filter_status == FILTER_STATUS_EXCLUDED_SHARE_SALE:
+            continue
+        if check_auction_date_expiry(p, reference_date=reference_date)["is_closed_mode"]:
+            continue
+        if not p.is_attractive:
+            continue
+        active.append(p)
+    return active
+
+
+def detect_estimated_price_sources(prop: AuctionProperty) -> Dict[str, Any]:
+    """
+    디스코·국토부 실거래가 중 1곳 이상 실데이터가 없거나 '미연동', '추정치', '감정가기준추정',
+    '매칭 폐기' 등이 포함된 경우 '시세 미검증'(is_estimated_price=True) 상태로 판별합니다.
+    """
+    reasons: List[str] = []
+    molit_estimated = False
+    disco_estimated = False
+
+    disco_case = (prop.disco.recent_sold_case if prop.disco else "") or ""
+    disco_avg = int(prop.disco.nearby_sold_price_avg if prop.disco else 0)
+    if disco_avg <= 0 or any(kw in disco_case for kw in ESTIMATED_PRICE_KEYWORDS):
+        disco_estimated = True
+        reasons.append(
+            f"디스코 실데이터 부재/추정치({disco_case[:60] or '0원'})"
+        )
+
+    molit_trend = (prop.molit.recent_trend if prop.molit else "") or ""
+    molit_txs = (prop.molit.transactions if prop.molit else []) or []
+    real_molit_txs = [
+        t
+        for t in molit_txs
+        if not any(kw in (t.building_name or "") for kw in ESTIMATED_PRICE_KEYWORDS)
+    ]
+    molit_tx_all_fake = bool(molit_txs) and len(real_molit_txs) == 0
+    molit_trend_unverified = (
+        any(kw in molit_trend for kw in ESTIMATED_PRICE_KEYWORDS)
+        or "국토부 실거래 조회" in molit_trend
+        or "표본 확인 중" in molit_trend
+    )
+    effective_molit_tx_cnt = (
+        len(real_molit_txs)
+        if molit_txs
+        else (0 if molit_trend_unverified else int(prop.molit.total_tx_count if prop.molit else 0))
+    )
+    molit_avg = int(prop.molit.similar_area_avg_price if prop.molit else 0)
+
+    if molit_trend_unverified or molit_tx_all_fake or effective_molit_tx_cnt <= 0 or molit_avg <= 0:
+        molit_estimated = True
+        reasons.append(
+            f"국토부 실거래 실데이터 부재/미연동({molit_trend[:60] or '표본 0건'})"
+        )
+
+    # 디스코/국토부 중 1곳 이상 실데이터가 없으면 '시세 미검증' 상태로 마킹
+    is_estimated = bool(prop.is_estimated_price or molit_estimated or disco_estimated)
+    if is_estimated and not reasons:
+        reasons.append("시세/실거래 API 미연동 추정치 기반 플래그 설정")
+
+    market_status = MARKET_UNVERIFIED_STATUS if is_estimated else MARKET_VERIFIED_STATUS
+
+    return {
+        "is_estimated_price": is_estimated,
+        "market_price_status": market_status,
+        "verification_warning_flag": MARKET_VERIFICATION_WARNING if is_estimated else "",
+        "molit_is_estimated": molit_estimated,
+        "disco_is_estimated": disco_estimated,
+        "real_molit_tx_count": effective_molit_tx_cnt,
+        "reasons": reasons,
+        "banner": ESTIMATED_PRICE_BANNER if is_estimated else "",
+    }
+
+
+def resolve_failed_count_info(prop: AuctionProperty) -> Dict[str, Any]:
+    """
+    법원 원본 유찰 횟수를 우선 신뢰하되, 값이 0(또는 누락)이면서 최저가/감정가 비율이
+    저감된 상태(예: 80.0%)라면 법원별 통상 저감률(서울/수도권 20%, 지방 30%) 기준으로
+    교차 검증 및 보정 결과를 반환합니다.
+    """
+    from shared.auction_utils import validate_appraisal_and_min_bid as _validate_prices
+
+    raw_fc = int(prop.failed_count or 0)
+    val = _validate_prices(
+        appraisal_price=int(prop.appraisal_price or 0),
+        min_bid_price=int(prop.min_bid_price or 0),
+        bid_deposit=int(prop.bid_deposit or 0),
+        failed_count=raw_fc,
+        court_name=prop.court_name or "",
+        court_code=prop.court_code or "",
+        address=prop.address or "",
+    )
+    resolved_fc = int(val["failed_count"])
+    corrected = bool(val.get("failed_count_corrected"))
+    warning = str(val.get("failed_count_warning") or prop.failed_count_warning or "")
+    if resolved_fc >= 1:
+        display_label = f"{resolved_fc}회 유찰 ({resolved_fc + 1}차 진행)"
+    else:
+        display_label = "0회 유찰 (1차 신건)"
+
+    return {
+        "original_failed_count": raw_fc,
+        "failed_count": resolved_fc,
+        "round_number": resolved_fc + 1,
+        "corrected": corrected,
+        "warning": warning,
+        "display_label": display_label,
+        "min_bid_ratio_pct": float(val.get("min_bid_ratio_pct", 0.0)),
+    }
+
+
+def is_jeonse_market_confirmed(prop: AuctionProperty) -> bool:
+    """
+    실제 전세 매물 또는 국토부 순수 전세 실거래 표본에 기반해 시장 전세가가 확인되었는지 판별합니다.
+    - 지분매각 또는 건축물대장 위반건축물 등재 물건은 전세 레버리지 차단(False).
+    - 국토부 전월세 실거래가 OpenAPI에서 순수 전세(monthlyRent==0) SSOT 일치 표본이 1건 이상 확인되면 확인(True).
+    - 그 외에는 네이버부동산 전세 표본·활성 매물 검증 기준을 적용합니다.
+    """
+    if prop.is_share_sale or prop.is_share_auction:
+        return False
+    if prop.bdsplanet and prop.bdsplanet.is_violation_building:
+        return False
+    if (
+        prop.molit
+        and prop.molit.jeonse_tx_count > 0
+        and (prop.molit.jeonse_new_contract_avg > 0 or prop.molit.jeonse_avg_deposit > 0)
+    ):
+        return True
+    nl = prop.naver_land
+    if not nl or nl.asking_jeonse_avg <= 0:
+        return False
+    if nl.jeonse_is_verified is False:
+        return False
+    if nl.jeonse_listing_count is not None and nl.jeonse_listing_count <= 0:
+        return False
+    if nl.active_listing_count <= 0:
+        return False
+    est_info = detect_estimated_price_sources(prop)
+    if (
+        est_info["is_estimated_price"]
+        and nl.jeonse_is_verified is not True
+        and not (nl.jeonse_listing_count and nl.jeonse_listing_count > 0)
+    ):
+        return False
+    return True
+
+
+def build_jeonse_reference_scenarios(
+    reference_price: int,
+    total_required_funds: int,
+    ins_126_limit: int = 0,
+    ratios: Tuple[Tuple[float, str], ...] = JEONSE_REFERENCE_RATIOS,
+) -> List[Dict[str, Any]]:
+    """
+    실제 전세 시세 표본이 0건이거나 API 미연동일 때, 일괄비율(70%) 확정 대신
+    참고용 전세가율 시나리오(기본 50% / 60% / 65% 범위)를 산출합니다.
+    """
+    base_price = max(0, int(reference_price or 0))
+    req_funds = max(0, int(total_required_funds or 0))
+    scenarios: List[Dict[str, Any]] = []
+    for ratio, label in ratios:
+        assumed_jeonse = int(round(base_price * ratio, -5)) if base_price > 0 else 0
+        eff_jeonse = (
+            min(assumed_jeonse, ins_126_limit)
+            if (ins_126_limit > 0 and assumed_jeonse > 0)
+            else assumed_jeonse
+        )
+        est_gap = max(0, req_funds - eff_jeonse)
+        scenarios.append(
+            {
+                "ratio_pct": int(round(ratio * 100)),
+                "label": label,
+                "assumed_jeonse": assumed_jeonse,
+                "effective_jeonse": eff_jeonse,
+                "estimated_gap": est_gap,
+            }
+        )
+    return scenarios
 
 
 def compute_regulated_mortgage_cap(
@@ -233,8 +501,8 @@ def check_auction_date_expiry(
     reference_date: Optional[date] = None,
 ) -> Dict[str, Any]:
     """
-    매각기일 < 기준일(오늘) 여부를 검증하여 기일이 이미 경과한 물건이 '진행중' 매력 매물로
-    잘못 노출되지 않도록 경고 및 상태 갱신 필요 여부를 반환합니다.
+    매각기일 < 기준일(오늘) 여부 및 경매 종료 상태(낙찰/취하/기각/변경/정지 등)를 검증하여
+    종료(복기) 모드 전환 여부, 경고 메시지, 상태 갱신 필요 여부를 반환합니다.
     """
     today = reference_date or date.today()
     today_str = today.isoformat()
@@ -243,7 +511,7 @@ def check_auction_date_expiry(
 
     already_closed = bool(
         (prop.winning_bid_price and prop.winning_bid_price > 0)
-        or any(k in status_str for k in ("낙찰", "매각", "종료", "취하", "기각", "취소", "변경", "연기"))
+        or any(k in status_str for k in CLOSED_STATUS_KEYWORDS)
     )
 
     parsed_dt: Optional[date] = None
@@ -257,20 +525,35 @@ def check_auction_date_expiry(
     days_elapsed = (today - parsed_dt).days if (is_expired and parsed_dt is not None) else 0
     needs_status_sync = bool(is_expired and not already_closed)
     recommended_status = "기일경과(최신결과 확인필요)" if needs_status_sync else (status_str or "진행중")
+    is_closed_mode = bool(already_closed or is_expired)
+    output_mode = "REVIEW" if is_closed_mode else "ACTIVE"
+
+    if is_expired and already_closed:
+        closed_reason = f"매각기일({raw_dt}) {days_elapsed}일 경과 및 상태 '{status_str}'"
+    elif already_closed:
+        closed_reason = f"경매 종료 상태('{status_str}')"
+    elif is_expired:
+        closed_reason = f"매각기일({raw_dt}) {days_elapsed}일 경과 (최신결과 미확인)"
+    else:
+        closed_reason = ""
 
     warning_msg = ""
     if is_expired:
         if already_closed:
             warning_msg = (
-                f"⏰ [종료/기일경과 물건] 매각기일({raw_dt})이 기준일({today_str})보다 {days_elapsed}일 경과했고 "
+                f"⏰ [종료/기일경과 물건 · 복기 모드] 매각기일({raw_dt})이 기준일({today_str})보다 {days_elapsed}일 경과했고 "
                 f"현재 상태는 '{status_str}'입니다."
             )
         else:
             warning_msg = (
-                f"⏰ [매각기일 경과 경고] 매각기일({raw_dt})이 기준일({today_str})보다 {days_elapsed}일 경과하여 "
+                f"⏰ [매각기일 경과 경고 · 복기 모드] 매각기일({raw_dt})이 기준일({today_str})보다 {days_elapsed}일 경과하여 "
                 f"'진행중' 매력 매물 선정에서 자동 제외되었습니다. 대법원 법원경매정보에서 최신 진행 결과"
                 f"(낙찰/유찰/연기/변경/취하/재매각)를 재조회해 상태를 갱신하십시오."
             )
+    elif already_closed:
+        warning_msg = (
+            f"⏰ [종료 물건 · 복기 모드] 현재 상태가 '{status_str}'로 신규 입찰 대상이 아니며 복기용 가정 시뮬레이션 모드로 전환되었습니다."
+        )
 
     return {
         "is_expired": is_expired,
@@ -278,6 +561,9 @@ def check_auction_date_expiry(
         "auction_date": raw_dt,
         "reference_date": today_str,
         "already_closed": already_closed,
+        "is_closed_mode": is_closed_mode,
+        "output_mode": output_mode,
+        "closed_reason": closed_reason,
         "needs_status_sync": needs_status_sync,
         "recommended_status": recommended_status,
         "warning_message": warning_msg,
@@ -292,47 +578,78 @@ def estimate_unpaid_mgmt_fee_accrual(
     reference_date: Optional[date] = None,
     settlement_months_min: int = 2,
     settlement_months_max: int = 3,
+    kapt_monthly_avg_fee: Optional[int] = None,
+    area_verification_status: str = AREA_STATUS_VERIFIED,
 ) -> Dict[str, Any]:
     """
     현황조사 시점의 미납관리비에서 단순 75%만 차감해 과소 추정되는 문제를 보완하여:
-    1) 월평균 관리비 = 총 미납관리비 / 연체 개월 수 산출
+    1) 현황조사서·관리사무소 실조회 값이 있으면 월평균 관리비(= 총 미납액 / 연체개월) 산출,
+       없거나 연체개월 미확인 시 고정값(15만원) 대신 전용면적 비례 구간(60㎡↓ / 60~85㎡ / 85㎡↑) 또는 K-apt 평균으로 fallback 산출
     2) 잔금 납부 및 명도 예상 기간(기본 2~3개월) 추가 누적액 산출
-    3) 동절기(11~3월) 포함 여부 판별 및 난방비 할증(+20%) 안내·유동성 버퍼 반영
-    4) 공용부분(75% 대법원 판례 기준) 최종 인수 추산액 및 유동성 버퍼를 반환합니다.
+    3) 동절기(11~3월) 포함 여부 판별 및 보수적 난방비 할증(+30%, 대형 85㎡ 초과 +35%) 반영
+    4) 공용부분(75% 대법원 판례 기준) 최종 인수 추산액, 유동성 버퍼, 추정치 배지('※ 면적 기준 추정치(실조회 필요)')를 반환합니다.
+    - 단, area_verification_status가 AREA_UNVERIFIED 또는 AREA_SANITY_CHECK_FAILED이거나 전용면적이 0 이하인 경우,
+      면적 의존 비용 계산(월관리비 추정·동절기 할증·공용부분 누적 추산액)을 전부 중단하고 보류 안내를 반환합니다.
     """
     base_fee = max(0, int(unpaid_mgmt_fee or 0))
     ratio = settings.COMMON_MGMT_FEE_ASSUMPTION_RATIO
     base_common_75 = int(round(base_fee * ratio, -4)) if base_fee > 0 else 0
 
-    if base_fee <= 0:
+    area_blocked = (
+        area_verification_status in (AREA_STATUS_UNVERIFIED, AREA_STATUS_SANITY_FAILED)
+        or float(exclusive_area_m2 or 0.0) <= 0.0
+    )
+    if area_blocked:
         return {
-            "base_unpaid_fee": 0,
-            "base_unpaid_months": 0,
+            "base_unpaid_fee": base_fee,
+            "base_unpaid_months": int(unpaid_mgmt_months or 0),
             "monthly_avg_fee": 0,
+            "monthly_fee_source": MGMT_FEE_UNVERIFIED_AREA_HOLD_MSG,
+            "is_area_estimated": False,
+            "is_area_suspended": True,
+            "estimate_badge": MGMT_FEE_UNVERIFIED_AREA_HOLD_MSG,
             "settlement_months_min": settlement_months_min,
             "settlement_months_max": settlement_months_max,
             "additional_accrual_min": 0,
             "additional_accrual_max": 0,
             "includes_winter": False,
+            "winter_surcharge_rate": 0.0,
             "winter_surcharge_estimate": 0,
             "winter_note": "",
             "base_common_75": 0,
-            "projected_total_min": 0,
-            "projected_total_max": 0,
+            "projected_total_min": base_fee,
+            "projected_total_max": base_fee,
+            "projected_total_with_winter": base_fee,
             "projected_common_min": 0,
             "projected_common_max": 0,
             "assumed_common_fee": 0,
             "liquidity_buffer_common_fee": 0,
-            "summary_note": "확인된 미납관리비 없음 (입찰 전 관리사무소 최종 확인 권장)",
+            "summary_note": MGMT_FEE_UNVERIFIED_AREA_HOLD_MSG,
         }
 
+    fallback_monthly, fallback_basis, fallback_is_area_est = estimate_fallback_monthly_mgmt_fee(
+        exclusive_area_m2=exclusive_area_m2,
+        kapt_monthly_avg_fee=kapt_monthly_avg_fee,
+    )
+
     months = int(unpaid_mgmt_months or 0)
-    if months > 0:
+    is_area_estimated = False
+    monthly_source = "현황조사/관리사무소 실조회"
+
+    if base_fee <= 0:
+        # 현황조사서·관리사무소 실조회 미납액이 없을 때에도 잔금·명도(2~3개월) 구간 공용관리비 리스크를
+        # 전용면적 비례 구간(또는 K-apt 평균) 기준으로 보수적으로 산출하고 추정 배지를 표기합니다.
+        monthly_avg = fallback_monthly
+        months = 0
+        is_area_estimated = fallback_is_area_est
+        monthly_source = fallback_basis
+    elif months > 0:
         monthly_avg = int(round(base_fee / months, -3))
     else:
-        default_unit = 300_000 if exclusive_area_m2 >= 100.0 else 170_000
-        months = max(1, int(round(base_fee / default_unit)))
-        monthly_avg = int(round(base_fee / months, -3))
+        months = max(1, int(round(base_fee / max(fallback_monthly, 1))))
+        monthly_avg = fallback_monthly
+        is_area_estimated = fallback_is_area_est
+        monthly_source = fallback_basis
 
     add_min = int(round(monthly_avg * settlement_months_min, -4))
     add_max = int(round(monthly_avg * settlement_months_max, -4))
@@ -353,9 +670,15 @@ def estimate_unpaid_mgmt_fee_accrual(
         m_num = ((anchor.month - 1 + offset) % 12) + 1
         window_months.add(m_num)
     includes_winter = bool(window_months & WINTER_HEATING_MONTHS)
-    winter_surcharge = int(round(add_max * 0.20, -4)) if includes_winter else 0
+    winter_rate = (
+        WINTER_HEATING_SURCHARGE_LARGE
+        if float(exclusive_area_m2 or 0.0) > 85.0
+        else WINTER_HEATING_SURCHARGE_STANDARD
+    )
+    winter_rate_pct = int(round(winter_rate * 100))
+    winter_surcharge = int(round(add_max * winter_rate, -4)) if includes_winter else 0
     winter_note = (
-        f"❄️ 동절기(11~3월) 포함 구간으로 난방비·급탕비 할증(+20~30%, 약 +{_fmt_man(winter_surcharge)}) 가능성 반영"
+        f"❄️ 동절기(11~3월) 포함 구간으로 난방비·급탕비 보수 할증(+{winter_rate_pct}%, 약 +{_fmt_man(winter_surcharge)}) 반영"
         if includes_winter
         else ""
     )
@@ -368,27 +691,49 @@ def estimate_unpaid_mgmt_fee_accrual(
     projected_common_max = int(round(projected_total_max * ratio, -4))
     liquidity_buffer_common = int(round(projected_total_with_winter * ratio, -4))
 
-    summary_note = (
-        f"현황조사 시점 {_fmt_man(base_fee)}({months}개월분, 월평균 {_fmt_man(monthly_avg)}) + "
-        f"잔금·명도({settlement_months_min}~{settlement_months_max}개월) 추가 누적 {_fmt_man(add_min)}~{_fmt_man(add_max)} "
-        f"→ 잔금시점 총 예상 {_fmt_man(projected_total_min)}~{_fmt_man(projected_total_max)} "
-        f"(공용부분 75% 인수 추산 {_fmt_man(projected_common_min)}~{_fmt_man(projected_common_max)}"
-        + (
-            f", 동절기 난방비 할증 버퍼 포함 {_fmt_man(liquidity_buffer_common)})"
-            if includes_winter
-            else ")"
+    estimate_badge = MGMT_FEE_ESTIMATE_BADGE if is_area_estimated else ""
+    badge_suffix = f" {estimate_badge}" if estimate_badge else ""
+
+    if base_fee <= 0:
+        summary_note = (
+            f"현황조사 실조회 미납액 미확인 → {monthly_source} 기준 월평균 {_fmt_man(monthly_avg)} 적용, "
+            f"잔금·명도({settlement_months_min}~{settlement_months_max}개월) 예상 누적 {_fmt_man(add_min)}~{_fmt_man(add_max)} "
+            f"(공용부분 75% 추산 {_fmt_man(projected_common_min)}~{_fmt_man(projected_common_max)}"
+            + (
+                f", 동절기 +{winter_rate_pct}% 할증 버퍼 포함 {_fmt_man(liquidity_buffer_common)}"
+                if includes_winter
+                else ""
+            )
+            + f"){badge_suffix}"
         )
-    )
+    else:
+        summary_note = (
+            f"현황조사 시점 {_fmt_man(base_fee)}({months}개월분, 월평균 {_fmt_man(monthly_avg)}) + "
+            f"잔금·명도({settlement_months_min}~{settlement_months_max}개월) 추가 누적 {_fmt_man(add_min)}~{_fmt_man(add_max)} "
+            f"→ 잔금시점 총 예상 {_fmt_man(projected_total_min)}~{_fmt_man(projected_total_max)} "
+            f"(공용부분 75% 인수 추산 {_fmt_man(projected_common_min)}~{_fmt_man(projected_common_max)}"
+            + (
+                f", 동절기 +{winter_rate_pct}% 할증 버퍼 포함 {_fmt_man(liquidity_buffer_common)}"
+                if includes_winter
+                else ""
+            )
+            + f"){badge_suffix}"
+        )
 
     return {
         "base_unpaid_fee": base_fee,
         "base_unpaid_months": months,
         "monthly_avg_fee": monthly_avg,
+        "monthly_fee_source": monthly_source,
+        "is_area_estimated": is_area_estimated,
+        "is_area_suspended": False,
+        "estimate_badge": estimate_badge,
         "settlement_months_min": settlement_months_min,
         "settlement_months_max": settlement_months_max,
         "additional_accrual_min": add_min,
         "additional_accrual_max": add_max,
         "includes_winter": includes_winter,
+        "winter_surcharge_rate": winter_rate if includes_winter else 0.0,
         "winter_surcharge_estimate": winter_surcharge,
         "winter_note": winter_note,
         "base_common_75": base_common_75,
@@ -400,6 +745,119 @@ def estimate_unpaid_mgmt_fee_accrual(
         "assumed_common_fee": projected_common_max,
         "liquidity_buffer_common_fee": liquidity_buffer_common,
         "summary_note": summary_note,
+    }
+
+
+def check_area_and_price_per_pyeong_sanity(
+    address: str,
+    property_type: str,
+    exclusive_area_m2: float,
+    appraisal_price: int,
+    is_share_auction: bool = False,
+) -> Dict[str, Any]:
+    """
+    전용면적 누락(AREA_UNVERIFIED) 및 지역·유형별 평당 감정가 상식 범위 이탈(AREA_SANITY_CHECK_FAILED)을 검증합니다.
+    - 전용면적 <= 0: AREA_UNVERIFIED (임의 폴백 금지, 건축물대장·등기부 표제부 재조회/수동 확인 필요)
+    - 서울 주거용/오피스텔: 평당 1,000만원 미만(면적 과대 오파싱 의심, 예: 28.31㎡ -> 306.0㎡ = 551만원/평) 또는 상한 초과(강남·용산 2.5억/평, 기타 1.2억/평)
+    - 경기·인천 주거용/오피스텔: 평당 450만원 미만 또는 1.2억/평 초과
+    - 기타 지방 주거용/오피스텔: 평당 200만원 미만 또는 1.2억/평 초과
+    """
+    addr = (address or "").strip()
+    ptype = (property_type or "").strip()
+    area = float(exclusive_area_m2 or 0.0)
+    appraisal = int(appraisal_price or 0)
+
+    if area <= 0.0:
+        warning = (
+            f"🚨 [P0 · {AREA_STATUS_UNVERIFIED}] 대법원 물건상세에서 전용면적이 정상 파싱되지 않았습니다(0.0㎡). "
+            f"임의 폴백(59㎡·감정가 역산·전용×0.45)을 차단했으며, 건축물대장·등기부 표제부 재조회 또는 수동 확인 전까지 "
+            f"시세·관리비·입찰가 자동 계산을 보류합니다."
+        )
+        return {
+            "passed": False,
+            "status": AREA_STATUS_UNVERIFIED,
+            "warning": warning,
+            "price_per_pyeong": 0,
+            "pyeong": 0.0,
+        }
+
+    pyeong = area / 3.3058
+    price_per_pyeong = int(round(appraisal / pyeong)) if (appraisal > 0 and pyeong > 0) else 0
+
+    if appraisal <= 0 or is_share_auction:
+        return {
+            "passed": True,
+            "status": AREA_STATUS_VERIFIED,
+            "warning": "",
+            "price_per_pyeong": price_per_pyeong,
+            "pyeong": round(pyeong, 2),
+        }
+
+    is_seoul = (
+        "서울" in addr
+        or any(d in addr for d in SEOUL_UNIQUE_DISTRICTS)
+    )
+    is_metro_suburb = ("경기" in addr) or ("인천" in addr)
+    is_residential_or_offi = (
+        not ptype
+        or any(k in ptype for k in ("아파트", "주상복합", "오피스텔", "다세대", "빌라", "연립", "도시형", "주택"))
+    )
+
+    # 1) 하한 이상치: 평당 감정가가 지역·유형별 상식 하한 미만 (전용면적 과대 오파싱 등)
+    lower_cap_per_pyeong = 0
+    region_label = ""
+    if is_residential_or_offi:
+        if is_seoul:
+            lower_cap_per_pyeong = 10_000_000  # 서울 주거용/오피스텔 하한: 평당 1,000만원
+            region_label = "서울 주거용/오피스텔"
+        elif is_metro_suburb:
+            lower_cap_per_pyeong = 4_500_000   # 경기·인천 주거용/오피스텔 하한: 평당 450만원
+            region_label = "수도권(경기·인천) 주거용/오피스텔"
+        else:
+            lower_cap_per_pyeong = 2_000_000   # 기타 지역 하한: 평당 200만원
+            region_label = "지방 주거용/오피스텔"
+
+    if lower_cap_per_pyeong > 0 and price_per_pyeong < lower_cap_per_pyeong:
+        warning = (
+            f"🚨 [P0 · {AREA_STATUS_SANITY_FAILED}] 전용면적({area:.2f}㎡, 약 {pyeong:.1f}평) 대비 "
+            f"감정가({appraisal:,}원)의 평당 단가가 약 {int(price_per_pyeong // 10_000):,}만원/평으로 "
+            f"{region_label} 상식 하한({lower_cap_per_pyeong // 10_000:,}만원/평)을 크게 하회합니다. "
+            f"전용면적 과대 오파싱(예: 소수점 절단·건물 전체면적 혼입) 가능성이 매우 높으므로 "
+            f"하위 시세·관리비·입찰가 자동 계산을 보류합니다. 건축물대장·등기부 표제부 재조회 또는 수동 확인이 필요합니다."
+        )
+        return {
+            "passed": False,
+            "status": AREA_STATUS_SANITY_FAILED,
+            "warning": warning,
+            "price_per_pyeong": price_per_pyeong,
+            "pyeong": round(pyeong, 2),
+        }
+
+    # 2) 상한 이상치: 평당 감정가가 지역 허용 상한 초과 (전용면적 과소 오파싱 또는 타 물건 금액 혼입)
+    upper_cap_per_pyeong = (
+        250_000_000 if is_prime_gangnam_yongsan_zone(addr) else 120_000_000
+    )
+    if area >= 5.0 and price_per_pyeong > upper_cap_per_pyeong:
+        warning = (
+            f"🚨 [P0 · {AREA_STATUS_SANITY_FAILED} · 평당 감정가 상한 이상치 경고] 전용면적({area:.2f}㎡, 약 {pyeong:.1f}평) 대비 "
+            f"감정가({appraisal:,}원)의 평당 단가가 약 {int(price_per_pyeong // 10_000):,}만원/평으로 "
+            f"지역 허용 상한({upper_cap_per_pyeong // 10_000:,}만원/평)을 초과합니다. "
+            f"전용면적 과소 오파싱 또는 타 물건 금액 혼입 가능성이 높으므로 하위 시세·관리비·입찰가 자동 계산을 보류하고 재검증이 필수입니다."
+        )
+        return {
+            "passed": False,
+            "status": AREA_STATUS_SANITY_FAILED,
+            "warning": warning,
+            "price_per_pyeong": price_per_pyeong,
+            "pyeong": round(pyeong, 2),
+        }
+
+    return {
+        "passed": True,
+        "status": AREA_STATUS_VERIFIED,
+        "warning": "",
+        "price_per_pyeong": price_per_pyeong,
+        "pyeong": round(pyeong, 2),
     }
 
 
@@ -447,6 +905,19 @@ def validate_property_sanity(
     cleaned_share_check = f"{addr} {base_right_info or ''}".replace("대지지분", "").replace("대지권지분", "")
     is_share_auction = explicit_share or ("지분" in cleaned_share_check)
 
+    # 0) P0 최우선: 전용면적 누락(AREA_UNVERIFIED) 및 평당 단가 상식 범위(하한·상한) 이상치 검증(AREA_SANITY_CHECK_FAILED)
+    area_chk = check_area_and_price_per_pyeong_sanity(
+        address=addr,
+        property_type=ptype,
+        exclusive_area_m2=exclusive_area_m2,
+        appraisal_price=appraisal_price,
+        is_share_auction=is_share_auction,
+    )
+    if not area_chk["passed"]:
+        warnings.append(str(area_chk["warning"]))
+        if should_raise:
+            raise AuctionParsingSanityError(str(area_chk["warning"]))
+
     if (
         is_prime_gangnam_yongsan_zone(addr)
         and "아파트" in ptype
@@ -488,27 +959,7 @@ def validate_property_sanity(
         if should_raise:
             raise AuctionParsingSanityError(msg)
 
-    # 4) 평당 감정가 상한 이상치 감지 (예: 성동구 59.8㎡ 48억 = 평당 2.65억/평 등 타 물건/광고 혼입 차단)
-    if (
-        appraisal_price > 0
-        and exclusive_area_m2 >= 15.0
-        and not is_share_auction
-    ):
-        pyeong = exclusive_area_m2 / 3.3058
-        price_per_pyeong = appraisal_price / pyeong
-        upper_cap_per_pyeong = (
-            250_000_000 if is_prime_gangnam_yongsan_zone(addr) else 120_000_000
-        )
-        if price_per_pyeong > upper_cap_per_pyeong:
-            msg = (
-                f"🚨 [평당 감정가 상한 이상치 경고 · Sanity Check 실패] 전용 {exclusive_area_m2}㎡(약 {pyeong:.1f}평) 대비 "
-                f"감정가({appraisal_price:,}원)가 평당 약 {int(price_per_pyeong // 10000):,}만원/평으로 "
-                f"지역 허용 상한({upper_cap_per_pyeong // 10000:,}만원/평)을 초과합니다. "
-                f"타 물건 금액 혼입 또는 단위 변환 오류 가능성이 높으므로 리포트 산출을 차단하고 재검증이 필수입니다."
-            )
-            warnings.append(msg)
-            if should_raise:
-                raise AuctionParsingSanityError(msg)
+    # 4) 평당 감정가 상한/하한 이상치는 상단 #0(check_area_and_price_per_pyeong_sanity)에서 AREA_SANITY_CHECK_FAILED로 통합 감지됨
 
     # 5) 검증된 교차 시세와 법원 감정가 괴리율(±40% 초과) 이상치 감지
     if (
@@ -581,7 +1032,9 @@ def get_effective_jeonse_leverage_cap(prop: AuctionProperty) -> Tuple[int, int, 
     """
     전세보증보험 한도(공시가 × 126%)와 실제 네이버부동산 시장 전세 호가를 비교하여
     실제 시장에서 세입자를 맞출 수 있는 '실효 전세 레버리지 상한선'을 반환합니다.
-    (지분매각 물건은 전세보증보험 126% 시뮬레이션을 원천 차단하여 0을 반환합니다.)
+    - 지분매각 물건은 전세보증보험 126% 시뮬레이션을 원천 차단하여 0을 반환합니다.
+    - 실제 전세 매물/실거래 표본이 0건이거나 API 미연동이면 일괄비율(70%)로 확정하지 않고
+      0(미확인)과 '전세 시세 미확인(수동 조회 필요)' 안내를 반환합니다.
 
     Returns:
       (effective_jeonse_cap, insurance_126_limit, market_jeonse_avg, cap_reason_note)
@@ -593,20 +1046,48 @@ def get_effective_jeonse_leverage_cap(prop: AuctionProperty) -> Tuple[int, int, 
             0,
             "🚫 지분매각(EXCLUDED_SHARE_SALE) — 전세보증보험(126%) 및 전세 레버리지 시뮬레이션 원천 차단",
         )
+    if prop.bdsplanet and prop.bdsplanet.is_violation_building:
+        return (
+            0,
+            0,
+            0,
+            "🚨 위반건축물 등재 — HUG 전세보증보험(126%) 가입 및 전세 레버리지 시뮬레이션 원천 차단",
+        )
     ins_limit = int(round(prop.official_price.official_price * settings.JEONSE_INSURANCE_RATIO, -4))
-    market_jeonse = prop.naver_land.asking_jeonse_avg
+    if not is_jeonse_market_confirmed(prop):
+        return (
+            0,
+            ins_limit,
+            0,
+            f"전세 시세 미확인(수동 조회 필요) — 실제 전세 표본 0건 또는 API 미연동으로 실효 전세상한 미확정 (참고: 공시가×126% 한도 {_fmt_man(ins_limit)})",
+        )
+    has_molit_jeonse = bool(
+        prop.molit
+        and prop.molit.jeonse_tx_count > 0
+        and (prop.molit.jeonse_new_contract_avg > 0 or prop.molit.jeonse_avg_deposit > 0)
+    )
+    if has_molit_jeonse:
+        market_jeonse = int(prop.molit.jeonse_new_contract_avg or prop.molit.jeonse_avg_deposit)
+        source_lbl = (
+            f"국토부 순수 전세 실거래(신규 평균, {prop.molit.jeonse_tx_count}건)"
+            if prop.molit.jeonse_new_contract_avg > 0
+            else f"국토부 순수 전세 실거래({prop.molit.jeonse_tx_count}건)"
+        )
+    else:
+        market_jeonse = prop.naver_land.asking_jeonse_avg
+        source_lbl = "시장 전세시세"
     if market_jeonse > 0 and market_jeonse < ins_limit:
         return (
             market_jeonse,
             ins_limit,
             market_jeonse,
-            f"시장 전세시세({_fmt_man(market_jeonse)}) 캡 적용 (보증보험 126% 한도 {_fmt_man(ins_limit)}보다 시장 전세가가 낮음)",
+            f"{source_lbl}({_fmt_man(market_jeonse)}) 캡 적용 (보증보험 126% 한도 {_fmt_man(ins_limit)}보다 실전 전세가가 낮음)",
         )
     return (
         ins_limit,
         ins_limit,
         market_jeonse,
-        f"공시가×126% 보증보험 한도({_fmt_man(ins_limit)}) 적용",
+        f"공시가×126% 보증보험 한도({_fmt_man(ins_limit)}) 적용 (기준 {source_lbl}: {_fmt_man(market_jeonse)})",
     )
 
 
@@ -694,6 +1175,15 @@ def build_hidden_risk_checklist(prop: AuctionProperty) -> List[str]:
     abn = detect_abnormal_discount_and_resale_risk(prop)
     checklist: List[str] = []
 
+    if prop.bdsplanet and prop.bdsplanet.is_violation_building:
+        v_note = prop.bdsplanet.violation_building_note or "건축물대장 위반건축물 등재"
+        checklist.append(
+            f"🚨 [최우선 경고 · 건축물대장 위반건축물 등재] {v_note} — "
+            "① 신생아특례·생애최초·보금자리론·일반 경락잔금대출 및 HUG 전세보증보험(126%) 원천 불가, "
+            "② 원상복구(철거) 전까지 매년 2회 이행강제금 반복 부과(매수인 승계), "
+            "③ 위반 내역(불법 증축/발코니 확장/방쪼개기 등) 원상복구 비용 및 시정 가능 여부를 구청 건축과에 반드시 사전 확인하십시오."
+        )
+
     if prop.is_share_auction:
         checklist.append(
             f"🚨 [최우선 확인 · 지분매각(공유지분 경매)] {prop.share_ratio_note or '전체 소유권이 아닌 일부 지분만 매각되는 특수물건입니다.'} "
@@ -721,7 +1211,21 @@ def build_hidden_risk_checklist(prop: AuctionProperty) -> List[str]:
             "대지권 등기 및 토지별도등기 확인: 등기부등본 및 매각물건명세서 비고란의 대지권 미등기/토지별도등기 인수 조건 유무 확인."
         )
 
-    if prop.exclusive_area_m2 >= 100.0:
+    area_blocked = prop.area_verification_status in (
+        AREA_STATUS_UNVERIFIED,
+        AREA_STATUS_SANITY_FAILED,
+    ) or prop.exclusive_area_m2 <= 0.0
+    if area_blocked:
+        checklist.insert(
+            0,
+            f"🚨 [P0 최우선 · {prop.area_verification_status}] 전용면적 검증 실패: "
+            f"{prop.area_verification_warning or '전용면적 누락 또는 평당가 이상치 감지'} — "
+            "입찰 전 등기부등본 표제부 및 건축물대장 전유부분 면적·대지권 비율을 직접 확인하십시오.",
+        )
+        checklist.append(
+            f"미납관리비 확인 보류: {MGMT_FEE_UNVERIFIED_AREA_HOLD_MSG}"
+        )
+    elif prop.exclusive_area_m2 >= 100.0:
         checklist.append(
             f"미납관리비 눈덩이 효과 주의 (대형 {pyeong}평형): 현재 파악된 미납관리비({_fmt_man(prop.unpaid_mgmt_fee)})는 현황조사 시점 또는 기본관리비 기준일 수 있습니다. "
             f"전용 {prop.exclusive_area_m2}㎡ 대형 평형의 동절기 난방비·커뮤니티 비용 포함 시 잔금 시점(낙찰 후 2~3개월 뒤)에는 300만~500만원 이상으로 불어날 수 있으므로, "
@@ -745,23 +1249,190 @@ def evaluate_and_recommend(
     2. 6대 부동산 사이트(디스코, 국토부실거래, 아실, 부동산플래닛, 공시가격알리미 126%, 네이버부동산) 교차 가치 산정
     3. 과거 유사 물건 낙찰 추적 데이터를 기반으로 입찰가 3단계(보수/적정/공격) 및 낙찰 확률 추천
     """
-    from shared.auction_utils import analyze_share_sale
+    from shared.auction_utils import (
+        AREA_MATCH_TOLERANCE_M2,
+        analyze_share_sale,
+        is_mixed_complex_or_area_compatible,
+    )
 
     rejection_reasons: List[str] = []
 
+    # 0-A) 전용면적 SSOT 고정 및 면적·평당 단가 P0 Sanity Check
+    ssot_area = get_ssot_exclusive_area_m2(prop)
+    if ssot_area > 0:
+        prop.ssot_exclusive_area_m2 = ssot_area
+        prop.exclusive_area_m2 = ssot_area
+        if prop.original_exclusive_area_m2 <= 0:
+            prop.original_exclusive_area_m2 = ssot_area
+    if prop.land_share_m2 <= 0 and any(
+        k in (prop.property_type or "") for k in ("아파트", "주상복합", "오피스텔", "다세대", "빌라", "연립")
+    ):
+        prop.land_share_unverified = True
+    elif prop.land_share_m2 > 0:
+        prop.land_share_unverified = False
+
+    area_sanity_info = check_area_and_price_per_pyeong_sanity(
+        address=prop.address,
+        property_type=prop.property_type,
+        exclusive_area_m2=ssot_area,
+        appraisal_price=prop.appraisal_price,
+        is_share_auction=bool(prop.is_share_auction or prop.is_share_sale),
+    )
+    prop.area_verification_status = str(area_sanity_info["status"])
+    prop.area_verification_warning = str(area_sanity_info["warning"])
+
+    # 0-B) 유찰 횟수 교차 검증 (법원 원본 우선 신뢰, 누락/0회 표기이나 최저가/감정가 < 95%이면 저감률 기준 자동 보정)
+    failed_info = resolve_failed_count_info(prop)
+    if failed_info["corrected"]:
+        prop.failed_count = failed_info["failed_count"]
+    if failed_info["warning"]:
+        prop.failed_count_warning = failed_info["warning"]
+
+    # 0-C) 외부 매칭(국토부·디스코·네이버) SSOT 전용면적(±5㎡) 및 혼합단지 물건종류(아파트 vs 오피스텔) 정합성 검증
+    #      + 감정가 단순 추정 가짜 표본 행(예: [2026-12-01] 감정가기준추정)을 실거래 표본 개수에서 분리
+    area_match_warnings: List[str] = list(prop.area_matching_warnings or [])
+
+    if prop.molit and prop.molit.transactions:
+        raw_txs = list(prop.molit.transactions)
+        real_txs = [
+            t
+            for t in raw_txs
+            if not any(kw in (t.building_name or "") for kw in ESTIMATED_PRICE_KEYWORDS)
+        ]
+        if len(real_txs) < len(raw_txs):
+            # 가짜 추정 표본 행은 실거래 표본(transactions, total_tx_count)에서 분리
+            prop.molit.transactions = real_txs
+            prop.molit.total_tx_count = len(real_txs)
+
+        if real_txs and ssot_area > 0:
+            compat_txs = []
+            for t in real_txs:
+                ok, reason = is_mixed_complex_or_area_compatible(
+                    ssot_area_m2=ssot_area,
+                    ssot_property_type=prop.property_type,
+                    candidate_area_m2=t.exclusive_area_m2,
+                    candidate_property_type=t.property_type,
+                    candidate_label=t.building_name,
+                    tolerance_m2=AREA_MATCH_TOLERANCE_M2,
+                )
+                if ok:
+                    compat_txs.append(t)
+                else:
+                    msg = f"[국토부 실거래] {t.building_name}({t.exclusive_area_m2}㎡): {reason}"
+                    if msg not in area_match_warnings:
+                        area_match_warnings.append(msg)
+            if len(compat_txs) != len(real_txs):
+                prop.molit.transactions = compat_txs
+                prop.molit.total_tx_count = len(compat_txs)
+                if compat_txs:
+                    prices = [t.deal_amount for t in compat_txs]
+                    prop.molit.similar_area_avg_price = int(sum(prices) / len(prices))
+                    prop.molit.min_deal_price = min(prices)
+                    prop.molit.max_deal_price = max(prices)
+                else:
+                    from collections import Counter
+
+                    cand_areas = sorted(t.exclusive_area_m2 for t in real_txs if t.exclusive_area_m2 > 0)
+                    c_min = round(cand_areas[0], 2) if cand_areas else None
+                    c_max = round(cand_areas[-1], 2) if cand_areas else None
+                    c_dist = [
+                        f"{area_int}㎡대({cnt}건)"
+                        for area_int, cnt in Counter(int(round(a)) for a in cand_areas).most_common(5)
+                    ] if cand_areas else []
+                    range_str = f"{c_min:.2f}~{c_max:.2f}㎡" if (c_min is not None and c_max is not None) else "미확인"
+                    dist_str = ", ".join(c_dist) if c_dist else "면적정보 없음"
+                    diag_str = (
+                        f"조회 기준 면적(ssot_area)={ssot_area:.2f}㎡ (±{AREA_MATCH_TOLERANCE_M2:.0f}㎡) | "
+                        f"동네 실거래 후보 {len(real_txs)}건 전용면적 범위: {range_str} | "
+                        f"대표 면적 분포: {dist_str}"
+                    )
+                    prop.molit.candidate_total_count = len(real_txs)
+                    prop.molit.candidate_area_min = c_min
+                    prop.molit.candidate_area_max = c_max
+                    prop.molit.candidate_area_distribution = c_dist
+                    prop.molit.mismatch_diagnostic = diag_str
+                    prop.molit.similar_area_avg_price = 0
+                    prop.molit.min_deal_price = 0
+                    prop.molit.max_deal_price = 0
+                    prop.molit.recent_trend = (
+                        f"시세 미검증 (동네 실거래 {len(real_txs)}건 존재하나 SSOT {ssot_area:.2f}㎡ ±5㎡ 및 "
+                        f"{prop.property_type} 일치 실거래 표본 0건 — 매칭 폐기 | 후보 면적 {range_str}, 분포: {dist_str})"
+                    )
+                    logger.warning(
+                        "[MOLIT_AREA_MISMATCH] case_no=%s dong=%s %s",
+                        prop.case_no,
+                        prop.molit.dong_name,
+                        diag_str,
+                    )
+
+    if prop.disco and prop.disco.nearby_sold_price_avg > 0 and ssot_area > 0:
+        d_ok, d_reason = is_mixed_complex_or_area_compatible(
+            ssot_area_m2=ssot_area,
+            ssot_property_type=prop.property_type,
+            candidate_area_m2=prop.disco.matched_area_m2,
+            candidate_property_type=prop.disco.matched_property_type,
+            candidate_label=prop.disco.recent_sold_case,
+            tolerance_m2=AREA_MATCH_TOLERANCE_M2,
+        )
+        if not d_ok:
+            msg = f"[디스코] {d_reason}"
+            if msg not in area_match_warnings:
+                area_match_warnings.append(msg)
+            prop.disco.nearby_sold_price_avg = 0
+            prop.disco.price_per_pyeong = 0
+            prop.disco.recent_sold_case = f"디스코 매칭 폐기 ({d_reason})"
+
+    if prop.naver_land and (
+        prop.naver_land.asking_sale_min > 0 or prop.naver_land.asking_jeonse_avg > 0
+    ) and ssot_area > 0:
+        n_ok, n_reason = is_mixed_complex_or_area_compatible(
+            ssot_area_m2=ssot_area,
+            ssot_property_type=prop.property_type,
+            candidate_area_m2=prop.naver_land.matched_area_m2,
+            candidate_property_type=prop.naver_land.verified_property_type,
+            candidate_label=prop.naver_land.complex_or_area_name,
+            tolerance_m2=AREA_MATCH_TOLERANCE_M2,
+        )
+        if not n_ok:
+            msg = f"[네이버부동산] {n_reason}"
+            if msg not in area_match_warnings:
+                area_match_warnings.append(msg)
+            prop.naver_land.asking_sale_min = 0
+            prop.naver_land.asking_sale_avg = 0
+            prop.naver_land.asking_jeonse_avg = 0
+            prop.naver_land.active_listing_count = 0
+            prop.naver_land.jeonse_listing_count = 0
+            prop.naver_land.jeonse_is_verified = False
+            prop.naver_land.verification_source = f"네이버부동산 매칭 폐기 ({n_reason})"
+
+    prop.area_matching_warnings = area_match_warnings
+
     # 6대 사이트 교차 시세 산출 (Estimated Market Value) — 지분매각 괴리 판별을 위해 먼저 계산
     # ① 디스코 인근 실제 매각가 (30%) + ② 국토부 동네 실거래 평균 (40%) + ⑥ 네이버부동산 최저호가×0.96 (30%)
+    # 단, 네이버 매물 호가가 미수집(0원)이거나 폐기되면 유효 출처 가중치만 재정규화하여 인위적 하락 방지
     disco_val = prop.disco.nearby_sold_price_avg
     molit_val = prop.molit.similar_area_avg_price
-    naver_effective_val = int(prop.naver_land.asking_sale_min * 0.96)
+    naver_effective_val = int(prop.naver_land.asking_sale_min * 0.96) if prop.naver_land.asking_sale_min > 0 else 0
 
-    estimated_market_value = int(
-        round((molit_val * 0.40 + disco_val * 0.30 + naver_effective_val * 0.30), -5)
-    )
+    weighted_sources = [
+        (molit_val, 0.40),
+        (disco_val, 0.30),
+        (naver_effective_val, 0.30),
+    ]
+    valid_sources = [(v, w) for v, w in weighted_sources if v > 0]
+    if valid_sources:
+        total_w = sum(w for _, w in valid_sources)
+        estimated_market_value = int(
+            round(sum(v * (w / total_w) for v, w in valid_sources), -5)
+        )
+    else:
+        estimated_market_value = prop.appraisal_price
 
-    # 원 전용면적 보존 (등기/건축물대장상 전체 전유부분 면적 기준)
-    if prop.original_exclusive_area_m2 <= 0 and prop.exclusive_area_m2 > 0:
-        prop.original_exclusive_area_m2 = prop.exclusive_area_m2
+    # 실거래·디스코 중 1곳 이상 실데이터 부재 시 '시세 미검증'(is_estimated_price=True) 마킹
+    est_price_info = detect_estimated_price_sources(prop)
+    prop.is_estimated_price = bool(est_price_info["is_estimated_price"])
+    prop.market_price_status = str(est_price_info["market_price_status"])
+    prop.estimated_price_reasons = list(est_price_info["reasons"])
 
     # 조건 0 (Hard Filter): 지분매각(공유지분 경매) 원천 제외 — 점수 계산·추천 리스트·126% 시뮬레이션 즉시 차단
     share_info = analyze_share_sale(
@@ -824,23 +1495,21 @@ def evaluate_and_recommend(
 
     prop.filter_status = FILTER_STATUS_ACTIVE
 
-    # 조건 0-B: 매각기일 경과 검증 (매각기일 < 오늘 날짜이면 '진행중' 매력 매물 선정에서 자동 제외 및 상태 갱신)
+    # 조건 0-B: 매각기일 경과 및 종료 상태 검증 (종료/기일경과 물건은 '진행중' 매력 매물 선정에서 자동 제외)
     expiry_info = check_auction_date_expiry(prop, reference_date=reference_date)
-    if not prop.sanity_check_passed:
-        lines.extend(
-            [
-                "> **🚨 [이상치 검증(Sanity Check) 실패 — 리포트 입찰 추천 차단 · 재검증 필수]**",
-                "> 아래 데이터 이상치가 감지되어 입찰가 추천 및 매력도 산출이 자동 차단되었습니다. 법원 매각물건명세서 및 공식 실거래가를 재검증한 후 다시 분석해 주세요.",
-            ]
-        )
-        for sw in prop.sanity_warnings:
-            lines.append(f"> - {sw}")
-        lines.append("")
-
-    if expiry_info["is_expired"]:
+    if expiry_info["is_closed_mode"]:
         if expiry_info["needs_status_sync"]:
             prop.status = expiry_info["recommended_status"]
-        rejection_reasons.append(expiry_info["warning_message"])
+        if expiry_info["warning_message"]:
+            rejection_reasons.append(expiry_info["warning_message"])
+
+    # 조건 0-C: 실거래·디스코 API 미연동(추정치) 시 매력 매물 선정 보류
+    if prop.is_estimated_price:
+        est_detail = "; ".join(prop.estimated_price_reasons[:2])
+        rejection_reasons.append(
+            f"{ESTIMATED_PRICE_BANNER} — 실거래 시세 확인 전 매력 매물 선정 보류"
+            + (f" ({est_detail})" if est_detail else "")
+        )
 
     # 재매각 건일 경우 입찰보증금을 20~30%로 자동 상향 반영
     resale_check_pre = detect_abnormal_discount_and_resale_risk(prop)
@@ -855,8 +1524,17 @@ def evaluate_and_recommend(
     if prop.occupant_type != "소유자":
         rejection_reasons.append(f"소유자 거주 조건 미충족 (현재 점유: {prop.occupant_type})")
 
-    # 조건 3: 권리상 하자 없음
-    if (prop.has_rights_defect or prop.assumed_rights_amount > 0) and not prop.is_share_auction:
+    # 조건 3: 권리상 하자 없음 (+ 건축물대장 위반건축물 Hard Warning)
+    is_violation_bldg = bool(prop.bdsplanet and prop.bdsplanet.is_violation_building)
+    if is_violation_bldg:
+        prop.has_rights_defect = True
+        prop.official_price.jeonse_insurance_limit = 0
+        prop.official_price.can_zero_gap_invest = False
+        v_note = prop.bdsplanet.violation_building_note or "건축물대장 표제부 위반건축물 등재"
+        rejection_reasons.append(
+            f"🚨 위반건축물 등재 ({v_note} — 정책대출·전세보증보험 불가 및 이행강제금 리스크)"
+        )
+    if (prop.has_rights_defect or prop.assumed_rights_amount > 0) and not prop.is_share_auction and not is_violation_bldg:
         rejection_reasons.append(
             f"권리상 인수 하자 존재 ({prop.base_right_info}, 인수금 {prop.assumed_rights_amount // 10000:,}만원)"
         )
@@ -899,17 +1577,42 @@ def evaluate_and_recommend(
     prop.sanity_check_passed = sanity_ok
     prop.sanity_warnings = sanity_warns
     if not sanity_ok:
-        for sw in sanity_warns:
-            rejection_reasons.append(sw)
+        # AREA_UNVERIFIED 또는 AREA_SANITY_CHECK_FAILED인 경우, 면적 의존 추정(시세·관리비·입찰가)을 전면 중단·보류
+        is_area_fail = prop.area_verification_status in (
+            AREA_STATUS_UNVERIFIED,
+            AREA_STATUS_SANITY_FAILED,
+        )
+        if is_area_fail:
+            prop.is_estimated_price = True
+            prop.market_price_status = MARKET_UNVERIFIED_STATUS
+            if prop.disco and any(kw in (prop.disco.recent_sold_case or "") for kw in ESTIMATED_PRICE_KEYWORDS + ("감정가",)):
+                prop.disco.nearby_sold_price_avg = 0
+                prop.disco.price_per_pyeong = 0
+                prop.disco.recent_sold_case = f"면적 이상치({prop.area_verification_status})로 시세 추정 보류"
+            if prop.molit and prop.molit.total_tx_count == 0:
+                prop.molit.similar_area_avg_price = 0
+                prop.molit.min_deal_price = 0
+                prop.molit.max_deal_price = 0
+            prop.unpaid_mgmt_note = MGMT_FEE_UNVERIFIED_AREA_HOLD_MSG
+            # P0 최우선 경고로 맨 앞에 삽입
+            for sw in reversed(sanity_warns):
+                if sw not in rejection_reasons:
+                    rejection_reasons.insert(0, sw)
+        else:
+            for sw in sanity_warns:
+                if sw not in rejection_reasons:
+                    rejection_reasons.append(sw)
         prop.is_attractive = False
         prop.attractiveness_score = 0
         prop.recommendation = None
         prop.rejection_reasons = rejection_reasons
         logger.warning(
-            "[SANITY_CHECK_FAILED] case_no=%s item_no=%s address=%s appraisal=%s est_market=%s warnings=%s",
+            "[%s] case_no=%s item_no=%s address=%s ssot_area=%.2f appraisal=%s est_market=%s warnings=%s",
+            prop.area_verification_status if is_area_fail else "SANITY_CHECK_FAILED",
             prop.case_no,
             prop.item_no,
             prop.address,
+            ssot_area,
             prop.appraisal_price,
             estimated_market_value,
             sanity_warns,
@@ -917,12 +1620,19 @@ def evaluate_and_recommend(
         return prop
 
     # 미납 관리비 잔금·명도 시점(2~3개월) 추가 누적액 및 동절기(11~3월) 난방비 할증 버퍼 반영 (공용부분 75% 기준)
+    kapt_avg_fee = (
+        int(prop.bdsplanet.kapt_monthly_common_mgmt_fee)
+        if (prop.bdsplanet and prop.bdsplanet.kapt_monthly_common_mgmt_fee > 0)
+        else None
+    )
     mgmt_accrual = estimate_unpaid_mgmt_fee_accrual(
         unpaid_mgmt_fee=prop.unpaid_mgmt_fee,
         unpaid_mgmt_months=prop.unpaid_mgmt_months,
         exclusive_area_m2=prop.exclusive_area_m2,
         auction_date=prop.auction_date,
         reference_date=reference_date,
+        kapt_monthly_avg_fee=kapt_avg_fee,
+        area_verification_status=prop.area_verification_status,
     )
     assumed_unpaid_mgmt = mgmt_accrual["liquidity_buffer_common_fee"]
 
@@ -1020,13 +1730,17 @@ def evaluate_and_recommend(
     )
 
     # ⑤ 공시가격알리미 전세보증보험 한도 (공시가 × 126%) 및 ⑥ 네이버 시장 전세가 비교 (실효 전세 상한선)
+    jeonse_confirmed = is_jeonse_market_confirmed(prop)
     effective_jeonse_cap, jeonse_limit, market_jeonse_avg, jeonse_cap_note = (
         get_effective_jeonse_leverage_cap(prop)
     )
     prop.official_price.jeonse_insurance_limit = jeonse_limit
-    # 실제 무피 투자 가능 여부는 '보증보험 126% 한도'와 '시장 전세 시세' 둘 다 적정 입찰가 이상이어야 성립 (지분매각은 단독 임대 불가이므로 무조건 False)
+    # 실제 무피 투자 가능 여부는 실제 전세 표본 확인 + '보증보험 126% 한도'와 '시장 전세 시세' 모두 적정 입찰가 이상일 때만 성립
     prop.official_price.can_zero_gap_invest = (
-        (not prop.is_share_auction) and (optimal_bid <= effective_jeonse_cap)
+        (not prop.is_share_auction)
+        and jeonse_confirmed
+        and effective_jeonse_cap > 0
+        and (optimal_bid <= effective_jeonse_cap)
     )
 
     # 예상 순수익(안전마진) = 추정 시세 - 적정 입찰가 - 인수 미납관리비 - 명도/취득세 비용
@@ -1068,28 +1782,31 @@ def evaluate_and_recommend(
         else ""
     )
     total_acquisition_cost = optimal_bid + assumed_unpaid_mgmt + total_ancillary_cost
+    est_suffix = " (추정 · API 미연동)" if prop.is_estimated_price else ""
+    naver_min_desc = (
+        f"⑥ 네이버 최저호가({prop.naver_land.asking_sale_min // 10000:,}만)"
+        if prop.naver_land.asking_sale_min > 0
+        else "⑥ 네이버 매매호가 미수집"
+    )
     rationale = [
-        f"① 디스코 인근 실매각가({disco_val // 10000:,}만) · ② 국토부 동네 실거래 평균({molit_val // 10000:,}만) · ⑥ 네이버 최저호가({prop.naver_land.asking_sale_min // 10000:,}만) 교차 분석 → 기준 시세 {estimated_market_value // 10000:,}만원 산출",
+        f"① 디스코({disco_val // 10000:,}만{'·추정' if est_price_info['disco_is_estimated'] else ''}) · ② 국토부 실거래({molit_val // 10000:,}만{'·추정' if est_price_info['molit_is_estimated'] else ''}) · {naver_min_desc} 교차 분석 → 기준 시세 {estimated_market_value // 10000:,}만원{est_suffix} 산출",
         f"과거 유사 조건({prop.property_type}·소유자점유·무하자) {len(similar_cases)}건 평균 시세대비 낙찰가율 {avg_market_ratio:.1f}% 적용",
         f"④ 부동산플래닛 건물 연식 {age_years}년차({prop.bdsplanet.age_condition_grade}) · ③ 아실 정비구역({prop.asil.redev_zone_name}){zone_tag}{dsr_tag} 보정 ({total_adj:+.1f}%p → 시세 대비 목표 낙찰가율 { round((optimal_bid / max(estimated_market_value, 1)) * 100, 1) }%)",
-        f"미납 관리비 공용분 인수 추산액 {assumed_unpaid_mgmt // 10000:,}만원 + 취득세·법무·명도비 {total_ancillary_cost // 10000:,}만원({tax_note} 기준 취득세·법무 약 {acquisition_tax_est // 10000:,}만 + 명도비) 선제 차감 → 총매입원가 약 {total_acquisition_cost // 10000:,}만원 (순안전마진 +{expected_net_profit // 10000:,}만원)",
+        f"미납 관리비 공용분 인수 추산액 {assumed_unpaid_mgmt // 10000:,}만원 + 취득세·법무·명도비 {total_ancillary_cost // 10000:,}만원({tax_note} 기준 취득세·법무 약 {acquisition_tax_est // 10000:,}만 + 명도비) 선제 차감 → 총매입원가 약 {total_acquisition_cost // 10000:,}만원 (순안전마진{' 추정' if prop.is_estimated_price else ''} +{expected_net_profit // 10000:,}만원)",
     ]
 
     abnormal_info = detect_abnormal_discount_and_resale_risk(prop)
     if abnormal_info["is_abnormal_low_min_bid"]:
         rationale.append(abnormal_info["resale_deposit_warning"])
-    if not prop.sanity_check_passed:
-        lines.extend(
-            [
-                "> **🚨 [이상치 검증(Sanity Check) 실패 — 리포트 입찰 추천 차단 · 재검증 필수]**",
-                "> 아래 데이터 이상치가 감지되어 입찰가 추천 및 매력도 산출이 자동 차단되었습니다. 법원 매각물건명세서 및 공식 실거래가를 재검증한 후 다시 분석해 주세요.",
-            ]
+    if prop.failed_count_warning:
+        rationale.insert(0, f"⚠️ [{prop.failed_count_warning}]")
+    if prop.is_estimated_price:
+        rationale.insert(
+            0,
+            f"{ESTIMATED_PRICE_BANNER} — 아래 시세·입찰가·안전마진은 모두 참고용 추정치입니다.",
         )
-        for sw in prop.sanity_warnings:
-            lines.append(f"> - {sw}")
-        lines.append("")
 
-    if expiry_info["is_expired"]:
+    if expiry_info["is_closed_mode"] and expiry_info["warning_message"]:
         rationale.insert(0, expiry_info["warning_message"])
     if prop.is_share_auction:
         rationale.insert(
@@ -1098,6 +1815,12 @@ def evaluate_and_recommend(
             "전체(100%) 소유권 매각이 아니므로 감정가·최저가가 낮다고 '초저가 급매물'로 오인해서는 안 됩니다. "
             "일반 주담대·정책대출·전세 세팅이 원천 불가하며, 공유자 우선매수신고권 및 공유물분할소송 할인율(지분 환산가 대비 추가 15~30% 할인)을 반드시 반영해야 합니다.",
         )
+    if is_violation_bldg:
+        rationale.insert(
+            0,
+            f"🚨 [건축물대장 위반건축물 경고] {prop.bdsplanet.violation_building_note or '위반건축물 등재 확인'} — "
+            "정책대출·일반 주담대·HUG 전세보증보험(126%)이 원천 불가하며 원상복구 전까지 이행강제금이 매수인에게 승계됩니다.",
+        )
     if not prop.sanity_check_passed:
         for sw in prop.sanity_warnings:
             rationale.insert(0, sw)
@@ -1105,6 +1828,19 @@ def evaluate_and_recommend(
     if prop.is_share_auction:
         rationale.append(
             "🚫 [지분매각 전세 세팅 불가] 단독 사용·수익권이 없는 공유지분 물건이므로 전세 임대 및 공시가×126% 전세보증보험 무피 레버리지 세팅은 원천 불가능합니다."
+        )
+    elif not jeonse_confirmed:
+        scens = build_jeonse_reference_scenarios(
+            reference_price=estimated_market_value,
+            total_required_funds=total_acquisition_cost,
+            ins_126_limit=jeonse_limit,
+        )
+        scen_summary = " / ".join(
+            f"{s['ratio_pct']}%({s['assumed_jeonse'] // 10000:,}만→갭 {s['estimated_gap'] // 10000:,}만)"
+            for s in scens
+        )
+        rationale.append(
+            f"⑤ 전세 시세 미확인(수동 조회 필요) — 실제 전세 표본 0건 또는 API 미연동으로 실효 전세상한 미확정. 참고용 전세가율 시나리오: {scen_summary}"
         )
     elif prop.official_price.can_zero_gap_invest:
         rationale.append(
@@ -1138,6 +1874,7 @@ def evaluate_and_recommend(
         estimated_eviction_and_tax=total_ancillary_cost,
         expected_net_profit=expected_net_profit,
         similar_cases_count=len(similar_cases),
+        is_estimated_price=prop.is_estimated_price,
         rationale=rationale,
     )
 
@@ -1162,13 +1899,19 @@ def evaluate_and_recommend(
         score += 7  # 재개발 구역 호재
     if prop.official_price.can_zero_gap_invest:
         score += 6  # 전세보증보험 126% 한도 내 레버리지 매력
-    if expected_net_profit >= 50_000_000:
-        score += 6
-    elif expected_net_profit >= 30_000_000:
-        score += 4
+    if not prop.is_estimated_price:
+        if expected_net_profit >= 50_000_000:
+            score += 6
+        elif expected_net_profit >= 30_000_000:
+            score += 4
+    else:
+        # 실거래·디스코 API 미연동 추정치 기반 물건은 점수 대폭 감점 및 상한 제한(보류 처리)
+        score = min(score - 20, 55)
 
     if prop.is_share_auction:
         score = min(score - 35, 30)
+    if is_violation_bldg:
+        score = min(score - 30, 35)
     if not prop.sanity_check_passed:
         score = min(score - 30, 35)
 
@@ -1602,30 +2345,53 @@ def evaluate_funding_strategies(
     rec = prop.recommendation
     target_bid = rec.optimal_bid if rec else prop.min_bid_price
     market_val = rec.estimated_market_value if rec else prop.appraisal_price
+    ssot_area = get_ssot_exclusive_area_m2(prop)
 
-    # 미납관리비 잔금·명도 시점 누적 추산 (월평균 × 2~3개월 + 동절기 난방비 할증 버퍼)
+    # 미납관리비 잔금·명도 시점 누적 추산 (K-apt 공식 평균 최우선, 없으면 면적비례 × 2~3개월 + 동절기 난방비 보수 할증 버퍼)
+    # 단, AREA_UNVERIFIED / AREA_SANITY_CHECK_FAILED 상태에서는 면적 의존 추정 전면 보류
+    area_status = str(getattr(prop, "area_verification_status", AREA_STATUS_VERIFIED) or AREA_STATUS_VERIFIED)
+    is_area_blocked = area_status in (AREA_STATUS_UNVERIFIED, AREA_STATUS_SANITY_FAILED) or ssot_area <= 0.0
+    kapt_avg_fee = (
+        int(prop.bdsplanet.kapt_monthly_common_mgmt_fee)
+        if (prop.bdsplanet and prop.bdsplanet.kapt_monthly_common_mgmt_fee > 0)
+        else None
+    )
     mgmt_accrual = estimate_unpaid_mgmt_fee_accrual(
         unpaid_mgmt_fee=prop.unpaid_mgmt_fee,
         unpaid_mgmt_months=prop.unpaid_mgmt_months,
-        exclusive_area_m2=prop.exclusive_area_m2,
+        exclusive_area_m2=ssot_area,
         auction_date=prop.auction_date,
         reference_date=reference_date,
+        kapt_monthly_avg_fee=kapt_avg_fee,
+        area_verification_status=area_status,
     )
     eviction_and_tax = (
-        rec.estimated_eviction_and_tax
-        if rec
-        else calculate_acquisition_tax_and_eviction(
-            target_bid, prop.property_type, prop.exclusive_area_m2, prop.occupant_type
-        )[0]
+        0
+        if is_area_blocked
+        else (
+            rec.estimated_eviction_and_tax
+            if rec
+            else calculate_acquisition_tax_and_eviction(
+                target_bid, prop.property_type, ssot_area, prop.occupant_type
+            )[0]
+        )
     )
-    assumed_mgmt_for_funds = max(
-        rec.assumed_unpaid_mgmt_fee if rec else 0,
-        mgmt_accrual["liquidity_buffer_common_fee"],
+    assumed_mgmt_for_funds = (
+        0
+        if is_area_blocked
+        else max(
+            rec.assumed_unpaid_mgmt_fee if rec else 0,
+            mgmt_accrual["liquidity_buffer_common_fee"],
+        )
     )
     add_costs = assumed_mgmt_for_funds + eviction_and_tax + prop.assumed_rights_amount
     total_required_funds = target_bid + add_costs
 
     expiry_info = check_auction_date_expiry(prop, reference_date=reference_date)
+    is_review_mode = bool(expiry_info["is_closed_mode"])
+    est_price_info = detect_estimated_price_sources(prop)
+    is_estimated_price = bool(est_price_info["is_estimated_price"])
+    jeonse_confirmed = is_jeonse_market_confirmed(prop)
     abnormal_discount_info = detect_abnormal_discount_and_resale_risk(prop)
     is_resale_auction = bool(abnormal_discount_info["is_resale_auction"])
     is_abnormal_low_min_bid = bool(abnormal_discount_info["is_abnormal_low_min_bid"])
@@ -1692,10 +2458,11 @@ def evaluate_funding_strategies(
         else f" · 스트레스 DSR(+{stress_dsr_info['stress_addon_pct']}%p, 적용금리 {stress_dsr_info['applied_stress_rate_pct']}%) 심사 별도"
     )
 
+    is_violation = bool(prop.bdsplanet and prop.bdsplanet.is_violation_building)
     # 전세 브릿지 구간에서 활용 가능한 일반 경락잔금대출 기준 (규제지역 40% + 시가별 절대캡 + 스트레스 DSR / 비규제 70%)
     bridge_ltv_ratio = REGULATED_GENERAL_AUCTION_LTV if (is_regulated_zone and not is_officetel) else NON_REGULATED_GENERAL_AUCTION_1ST_LTV
     bridge_ltv_pct = int(round(bridge_ltv_ratio * 100))
-    if prop.is_share_sale or prop.is_share_auction:
+    if prop.is_share_sale or prop.is_share_auction or is_violation or is_area_blocked:
         bridge_loan_max = 0
     else:
         bridge_ltv_raw = min(
@@ -1712,9 +2479,31 @@ def evaluate_funding_strategies(
         ins_126_limit = 0
         market_jeonse_avg = 0
         jeonse_cap_note = "🚫 지분매각(EXCLUDED_SHARE_SALE) — 전세보증보험(126%) 시뮬레이션 미실행"
+        jeonse_scenarios: List[Dict[str, Any]] = []
+    elif is_area_blocked:
+        effective_jeonse_cap = 0
+        ins_126_limit = 0
+        market_jeonse_avg = 0
+        jeonse_cap_note = f"⏸️ [{area_status}] 면적 미검증/이상치 감지로 전세 레버리지 시뮬레이션 보류"
+        jeonse_scenarios = []
+    elif is_violation:
+        effective_jeonse_cap = 0
+        ins_126_limit = 0
+        market_jeonse_avg = 0
+        jeonse_cap_note = "🚨 위반건축물 등재 — HUG 전세보증보험(126%) 및 전세 레버리지 시뮬레이션 차단"
+        jeonse_scenarios = []
     else:
         effective_jeonse_cap, ins_126_limit, market_jeonse_avg, jeonse_cap_note = (
             get_effective_jeonse_leverage_cap(prop)
+        )
+        jeonse_scenarios = (
+            []
+            if jeonse_confirmed
+            else build_jeonse_reference_scenarios(
+                reference_price=market_val,
+                total_required_funds=total_required_funds,
+                ins_126_limit=ins_126_limit,
+            )
         )
 
     evaluated_items: List[Dict[str, Any]] = []
@@ -1755,6 +2544,32 @@ def evaluate_funding_strategies(
                 eligibility_status = "⚠️ 특수 출구전략만 가능 (일반 시장 급매도 불가 — 공유자 협상·공유물분할소송 필수)"
                 sub_note = "일반 매수자에게 단독 매도가 불가능하며 ① 타 공유자 대상 지분 매도 협상 또는 ② 공유물분할청구소송(형식적 경매)으로만 자금 회수 가능"
                 checkpoint = "소송 및 배당 회수까지 통상 1년~2년 이상 자금이 묶이므로 단기 회전(플리핑) 전략에 부적합하며, 공유자 우선매수신고권 행사 가능성을 먼저 점검하세요."
+        elif is_violation:
+            eligible = False
+            max_financing = 0
+            v_desc = (prop.bdsplanet.violation_building_note if prop.bdsplanet else "") or "건축물대장 위반건축물 등재"
+            if key in ("newborn_special", "first_time_buyer", "policy_mortgage"):
+                eligibility_status = "🚫 불가 (건축물대장 위반건축물 등재 — 주택기금·정책대출 원천 제외)"
+                sub_note = f"{v_desc}로 인해 신생아특례·생애최초·보금자리론 등 모든 정책모기지 취급이 거절됩니다"
+                checkpoint = "위반건축물 해소(원상복구 및 대장 말소) 전에는 정책대출 및 1금융권 주담대가 불가하므로 전액 현금 조달과 이행강제금·복구비 부담을 우선 검토하세요."
+            elif key == "jeonse_126_leverage":
+                eligibility_status = "🚫 불가 (위반건축물 등재 — HUG 전세보증보험 126% 및 전세대출 원천 불가)"
+                sub_note = f"{v_desc}로 인해 임차인의 HUG 전세보증보험 가입 및 전세자금대출이 거절되어 전세 레버리지 세팅이 불가능합니다"
+                checkpoint = "위반건축물은 세입자 전세대출·보증보험이 막혀 시세 대비 큰 폭의 할인 없이는 임대가 극히 어렵습니다."
+            elif key == "auction_balance_loan":
+                eligibility_status = "🚫 불가 (위반건축물 등재 — 1·2금융권 경락잔금대출 거절 우려)"
+                sub_note = f"{v_desc}로 인해 일반 1·2금융권 경락잔금대출 취급이 제한되므로 전액 자기자본(또는 특수 고금리 담보 별도 심사) 전제 필요"
+                checkpoint = "입찰 전 대출상담사에 위반건축물 현황(불법 증축 면적 등)을 전달해 원상복구 조건부 대출 가능 여부와 이행강제금 누적액을 반드시 확인하세요."
+            elif key == "short_term_flipping":
+                eligibility_status = "⚠️ 고위험 (위반건축물 원상복구 완료 전 일반 매수자 대출 불가로 환금성 급락)"
+                sub_note = f"{v_desc} 상태에서는 매수인 주담대가 막혀 단기 매도(플리핑) 출구전략이 극도로 어렵습니다"
+                checkpoint = "구청 건축과에 위반 내역과 원상복구 비용·소요 기간을 먼저 확인하고, 복구 후 위반 표기 말소 가능 시에만 제한적으로 검토하세요."
+        elif is_area_blocked:
+            eligible = False
+            max_financing = 0
+            eligibility_status = f"⏸️ 보류 ([{area_status}] 전용면적 미검증/이상치 감지 — 시뮬레이션 중단)"
+            sub_note = "전용면적 파싱 누락 또는 평당 감정가 이상치가 감지되어 건축물대장·등기부 표제부 재확인 전까지 대출·전세 시뮬레이션을 보류합니다"
+            checkpoint = "건축물대장 및 등기부등본 표제부에서 정확한 전유부분 면적과 대지권 비율을 확인한 뒤 재분석하세요."
         elif key == "newborn_special":
             if not prop.sanity_check_passed:
                 eligible = False
@@ -1768,11 +2583,11 @@ def evaluate_funding_strategies(
                 eligibility_status = "🚫 불가 (오피스텔은 준주택으로 디딤돌/신생아특례 제외)"
                 sub_note = "오피스텔(준주택)은 주택기금 신생아 특례 디딤돌 대출 대상 주택에 해당하지 않습니다"
                 checkpoint = "오피스텔은 일반 경락잔금대출 또는 시중은행 오피스텔 담보대출로 자금 조달 계획을 수립하세요."
-            elif prop.exclusive_area_m2 > 85.0:
+            elif ssot_area > 85.0:
                 eligible = False
                 max_financing = 0
-                eligibility_status = f"⚠️ 불가 (전용 {prop.exclusive_area_m2}㎡ > 국민평형 85㎡ 기준 초과)"
-                sub_note = f"전용면적 {prop.exclusive_area_m2}㎡가 국민주택규모(85㎡) 상한을 초과하여 신생아 특례 디딤돌 대출 대상에서 제외됩니다"
+                eligibility_status = f"⚠️ 불가 (전용 {ssot_area}㎡ > 국민평형 85㎡ 기준 초과)"
+                sub_note = f"대법원 SSOT 전용면적 {ssot_area}㎡가 국민주택규모(85㎡) 상한을 초과하여 신생아 특례 디딤돌 대출 대상에서 제외됩니다"
                 checkpoint = "전용 85㎡ 초과 물건은 신생아 특례 적용이 불가하므로 생애최초 주담대 또는 일반 경락잔금대출로 전환 검토하세요."
             elif (
                 target_bid > NEWBORN_SPECIAL_PRICE_CAP_WON
@@ -1781,37 +2596,30 @@ def evaluate_funding_strategies(
             ):
                 eligible = False
                 max_financing = 0
-                exceeded_parts: List[str] = []
-                if target_bid > NEWBORN_SPECIAL_PRICE_CAP_WON:
-                    exceeded_parts.append(f"적정 추천 입찰가(낙찰예상가) {_fmt_man(target_bid)}")
-                if market_val > NEWBORN_SPECIAL_PRICE_CAP_WON:
-                    exceeded_parts.append(f"KB/부동산원 추정시세 {_fmt_man(market_val)}")
-                if prop.appraisal_price > NEWBORN_SPECIAL_PRICE_CAP_WON:
-                    exceeded_parts.append(f"감정가 {_fmt_man(prop.appraisal_price)}")
-                exceeded_str = " · ".join(exceeded_parts)
-
+                bid_lbl = "가정 기준가" if is_review_mode else "낙찰예상가"
+                mkt_lbl = "추정시세(API미연동)" if is_estimated_price else "추정시세"
+                basis_summary = (
+                    f"감정가 {_fmt_man(prop.appraisal_price)} · "
+                    f"{bid_lbl} {_fmt_man(target_bid)} · "
+                    f"{mkt_lbl} {_fmt_man(market_val)}"
+                )
                 if target_bid <= NEWBORN_SPECIAL_PRICE_CAP_WON:
                     eligibility_status = (
-                        f"⚠️ 불가 (낙찰예상가 {_fmt_man(target_bid)}≤9억이나, "
-                        f"{exceeded_str} > 9억 평가액 기준 초과)"
+                        f"⚠️ 불가 (담보평가액 9억 초과 — {basis_summary})"
                     )
                     sub_note = (
-                        f"적정 추천 입찰가(낙찰예상가)는 {_fmt_man(target_bid)}으로 9억 이하이나, "
-                        f"신생아 특례는 낙찰가가 9억 이하라도 KB/부동산원 시세(추정 {_fmt_man(market_val)})·감정가({_fmt_man(prop.appraisal_price)}) 등 "
-                        f"담보 평가액이 9억 원을 초과하면 대출이 불가합니다"
+                        f"9억 평가액 기준 초과로 불가 ({basis_summary}; 낙찰가 9억 이하라도 시세·감정가 초과 시 거절)"
                     )
                 else:
                     eligibility_status = (
-                        f"⚠️ 불가 (낙찰예상가 {_fmt_man(target_bid)} · 추정시세 {_fmt_man(market_val)} · "
-                        f"감정가 {_fmt_man(prop.appraisal_price)} 중 9억 한도 초과)"
+                        f"⚠️ 불가 (주택가액 9억 상한 초과 — {basis_summary})"
                     )
                     sub_note = (
-                        f"주택가액 9억 원 상한 초과({exceeded_str})로 신생아 특례 디딤돌 대출 대상에서 제외됩니다 "
-                        f"(감정가 {_fmt_man(prop.appraisal_price)} / 적정 추천 입찰가 {_fmt_man(target_bid)} / KB·부동산원 추정시세 {_fmt_man(market_val)})"
+                        f"주택가액 9억 원 상한 초과로 신생아 특례 대출 제외 ({basis_summary})"
                     )
                 checkpoint = (
-                    "[직접실행/대환 불가 안내] 경매 낙찰가가 9억 이하로 낮아지더라도 실행 시점의 KB시세·한국부동산원 시세가 9억 원을 초과하면 "
-                    "신생아 특례 대환 및 직접실행이 거절됩니다. 입찰 전 실제 KB시세(일반평균가/하한가) 9억 이하 여부를 최종 확인하고, 초과 시 생애최초(규제 70%) 또는 일반 경락대출로 선회하세요."
+                    "[직접실행/대환 불가 안내] 실행 시점의 KB시세·한국부동산원 시세 또는 감정가가 9억 원을 초과하면 "
+                    "신생아 특례 직접실행·대환이 모두 거절됩니다. 실제 KB시세 9억 이하 여부를 확인하고, 초과 시 생애최초(규제 70%) 또는 일반 경락대출로 선회하세요."
                 )
             else:
                 eligible = True
@@ -1819,7 +2627,7 @@ def evaluate_funding_strategies(
                 ltv80 = min(NEWBORN_SPECIAL_LOAN_CAP_WON, int(round(target_bid * 0.80, -4)))
                 max_financing = ltv70 if is_regulated_zone else ltv80
                 eligibility_status = (
-                    f"✅ 요건 부합 (전용 {prop.exclusive_area_m2}㎡≤85㎡ · "
+                    f"✅ 요건 부합 (전용 {ssot_area}㎡≤85㎡ · "
                     f"낙찰예상가 {_fmt_man(target_bid)} / 추정시세 {_fmt_man(market_val)} / 감정가 {_fmt_man(prop.appraisal_price)} 모두 9억 이하 · 최대 4억 한도)"
                 )
                 ltv_note = (
@@ -1945,8 +2753,6 @@ def evaluate_funding_strategies(
             )
 
         elif key == "jeonse_126_leverage":
-            # 보증보험 126% 한도와 실제 시장 전세 시세 중 낮은 금액이 실전 전세 레버리지 상한선
-            max_financing = effective_jeonse_cap
             bridge_peak_warning = (
                 f"🚨 [명도 전 브릿지 구간 실제 현금 피크 경고] 잔금 납부 시점에는 세입자 전세금을 바로 받을 수 없으므로 "
                 f"{zone_label} 일반 경락잔금대출(LTV {bridge_ltv_pct}%{cap_note_suffix} = {_fmt_man(bridge_loan_max)}) 활용 시 "
@@ -1958,36 +2764,62 @@ def evaluate_funding_strategies(
                     "bridge_loan_max": bridge_loan_max,
                     "bridge_cash_peak": bridge_cash_peak,
                     "bridge_peak_warning": bridge_peak_warning,
+                    "jeonse_confirmed": jeonse_confirmed,
+                    "jeonse_scenarios": jeonse_scenarios,
                 }
             )
-            if target_bid <= effective_jeonse_cap:
-                eligible = True
+            if not jeonse_confirmed:
+                eligible = False
+                max_financing = 0
+                scen_str = " / ".join(
+                    f"{sc['ratio_pct']}%({_fmt_man(sc['assumed_jeonse'])}→갭 {_fmt_man(sc['estimated_gap'])})"
+                    for sc in jeonse_scenarios
+                )
                 eligibility_status = (
-                    f"💎 최종 갭 소액 ({zone_label} · 추천낙찰가 {_fmt_man(target_bid)} ≤ 실효 전세상한 {_fmt_man(effective_jeonse_cap)} · "
-                    f"단, 명도 전 브릿지 현금피크 {_fmt_man(bridge_cash_peak)})"
+                    f"⚠️ 전세 시세 미확인(수동 조회 필요) — 참고 시나리오(50%/60%/65%) 확인 · "
+                    f"브릿지 현금피크 {_fmt_man(bridge_cash_peak)}"
+                )
+                sub_note = (
+                    f"실제 전세 매물/실거래 표본 0건 또는 API 미연동으로 실효 전세 레버리지 상한선 확정 불가 "
+                    f"(참고: 공시가×126% {_fmt_man(ins_126_limit)} | 전세가율 시나리오: {scen_str} | "
+                    f"명도 전 브릿지 현금 피크 {_fmt_man(bridge_cash_peak)})"
+                )
+                checkpoint = (
+                    "실제 전세 시세 표본이 없어 매매가×일괄비율(예: 70%)로 전세가를 확정하지 않았습니다. "
+                    "네이버부동산·아실·국토부 전월세 실거래가에서 해당 단지(연식·세대수 반영)의 실제 전세 호가와 거래 사례를 수동 조회한 뒤 "
+                    f"위 50%/60%/65% 참고 시나리오 및 명도 전 브릿지 현금 피크({_fmt_man(bridge_cash_peak)})를 재검증하세요."
                 )
             else:
-                eligible = True
-                if market_jeonse_avg > 0 and market_jeonse_avg < ins_126_limit:
+                # 보증보험 126% 한도와 실제 시장 전세 시세 중 낮은 금액이 실전 전세 레버리지 상한선
+                max_financing = effective_jeonse_cap
+                if target_bid <= effective_jeonse_cap:
+                    eligible = True
                     eligibility_status = (
-                        f"🟡 시장 전세가 캡 적용 ({zone_label} · 126%한도 {_fmt_man(ins_126_limit)}이나 시장전세 {_fmt_man(market_jeonse_avg)} 상한 · "
-                        f"브릿지 현금피크 {_fmt_man(bridge_cash_peak)})"
+                        f"💎 최종 갭 소액 ({zone_label} · {'가정기준가' if is_review_mode else '추천낙찰가'} {_fmt_man(target_bid)} ≤ 실효 전세상한 {_fmt_man(effective_jeonse_cap)} · "
+                        f"단, 명도 전 브릿지 현금피크 {_fmt_man(bridge_cash_peak)})"
                     )
                 else:
-                    eligibility_status = (
-                        f"🟡 일부 현금 투입 ({zone_label} · 실효 전세상한 {_fmt_man(effective_jeonse_cap)} < 추천낙찰가 {_fmt_man(target_bid)} · "
-                        f"브릿지 현금피크 {_fmt_man(bridge_cash_peak)})"
-                    )
-            sub_note = (
-                f"최종 전세조달 상한 {_fmt_man(effective_jeonse_cap)} "
-                f"(네이버 시장전세 평균 {_fmt_man(market_jeonse_avg)} / 공시가×126% 보증한도 {_fmt_man(ins_126_limit)}) | "
-                f"🚨 명도 전 브릿지(일반 경락대출 LTV {bridge_ltv_pct}%={_fmt_man(bridge_loan_max)}) 기준 실제 현금 피크(병목): {_fmt_man(bridge_cash_peak)}"
-            )
-            checkpoint = (
-                f"{bridge_peak_warning}. 공시가×126%는 HUG 보증보험 상한일 뿐 실제 세입자는 '현재 시장 전세시세' 기준으로만 구해지며, "
-                f"잔금 납부~명도 완료까지 2~3개월간 ① 단기 경락잔금대출(LTV {bridge_ltv_pct}%) + 자기자본({_fmt_man(bridge_cash_peak)})으로 잔금을 먼저 완납한 뒤 "
-                "② 세입자 전세잔금으로 대출을 상환하는 2단계 유동성 구조(실제 현금 피크 조달 가능 여부) 검증이 필수입니다."
-            )
+                    eligible = True
+                    if market_jeonse_avg > 0 and market_jeonse_avg < ins_126_limit:
+                        eligibility_status = (
+                            f"🟡 시장 전세가 캡 적용 ({zone_label} · 126%한도 {_fmt_man(ins_126_limit)}이나 시장전세 {_fmt_man(market_jeonse_avg)} 상한 · "
+                            f"브릿지 현금피크 {_fmt_man(bridge_cash_peak)})"
+                        )
+                    else:
+                        eligibility_status = (
+                            f"🟡 일부 현금 투입 ({zone_label} · 실효 전세상한 {_fmt_man(effective_jeonse_cap)} < {'가정기준가' if is_review_mode else '추천낙찰가'} {_fmt_man(target_bid)} · "
+                            f"브릿지 현금피크 {_fmt_man(bridge_cash_peak)})"
+                        )
+                sub_note = (
+                    f"최종 전세조달 상한 {_fmt_man(effective_jeonse_cap)} "
+                    f"(네이버 시장전세 평균 {_fmt_man(market_jeonse_avg)} / 공시가×126% 보증한도 {_fmt_man(ins_126_limit)}) | "
+                    f"🚨 명도 전 브릿지(일반 경락대출 LTV {bridge_ltv_pct}%={_fmt_man(bridge_loan_max)}) 기준 실제 현금 피크(병목): {_fmt_man(bridge_cash_peak)}"
+                )
+                checkpoint = (
+                    f"{bridge_peak_warning}. 공시가×126%는 HUG 보증보험 상한일 뿐 실제 세입자는 '현재 시장 전세시세' 기준으로만 구해지며, "
+                    f"잔금 납부~명도 완료까지 2~3개월간 ① 단기 경락잔금대출(LTV {bridge_ltv_pct}%) + 자기자본({_fmt_man(bridge_cash_peak)})으로 잔금을 먼저 완납한 뒤 "
+                    "② 세입자 전세잔금으로 대출을 상환하는 2단계 유동성 구조(실제 현금 피크 조달 가능 여부) 검증이 필수입니다."
+                )
 
         elif key == "policy_mortgage":
             if is_officetel:
@@ -2002,18 +2834,19 @@ def evaluate_funding_strategies(
             ):
                 eligible = False
                 max_financing = 0
-                eligibility_status = (
-                    f"⚠️ 불가 (낙찰예상가 {_fmt_man(target_bid)} / 추정시세 {_fmt_man(market_val)} / "
-                    f"감정가 {_fmt_man(prop.appraisal_price)} 중 보금자리론·디딤돌 6억 기준 초과)"
+                bid_lbl = "가정 기준가" if is_review_mode else "낙찰예상가"
+                mkt_lbl = "추정시세(API미연동)" if is_estimated_price else "추정시세"
+                basis_summary = (
+                    f"감정가 {_fmt_man(prop.appraisal_price)} · "
+                    f"{bid_lbl} {_fmt_man(target_bid)} · "
+                    f"{mkt_lbl} {_fmt_man(market_val)}"
                 )
-                sub_note = (
-                    f"보금자리론·일반 디딤돌 주택가격 상한(6억 원) 초과 "
-                    f"(감정가 {_fmt_man(prop.appraisal_price)} / 낙찰예상가 {_fmt_man(target_bid)} / 추정시세 {_fmt_man(market_val)})"
-                )
+                eligibility_status = f"⚠️ 불가 (보금자리론·디딤돌 6억 기준 초과 — {basis_summary})"
+                sub_note = f"주택가격 6억 원 상한 초과로 보금자리론·일반 디딤돌 제외 ({basis_summary})"
             else:
                 eligible = True
                 max_financing = min(420_000_000, int(round(target_bid * 0.70, -4)))
-                area_note = "충족" if prop.exclusive_area_m2 <= 85.0 else "85㎡초과(보금자리론만 검토)"
+                area_note = "충족" if ssot_area <= 85.0 else "85㎡초과(보금자리론만 검토)"
                 eligibility_status = f"✅ 적용 가능 ({zone_label} · 6억 이하 주택 · 면적요건 {area_note})"
                 sub_note = f"LTV 70% 기준 약 {_fmt_man(max_financing)} (최대 4.2억 한도)"
             checkpoint = (
@@ -2058,7 +2891,14 @@ def evaluate_funding_strategies(
 
         if available_cash is not None and available_cash > 0:
             cash_diff = available_cash - cash_check_target
-            if not eligible and max_financing == 0:
+            if key == "jeonse_126_leverage" and not jeonse_confirmed and not is_share:
+                scen_gaps = [sc["estimated_gap"] for sc in jeonse_scenarios]
+                gap_rng = f"{_fmt_man(min(scen_gaps))}~{_fmt_man(max(scen_gaps))}" if scen_gaps else "-"
+                if cash_diff >= 0:
+                    cash_verdict = f"⚠️ 전세 시세 미확인 (참고 갭 범위 {gap_rng} · 브릿지 피크 {_fmt_man(bridge_cash_peak)} 충족)"
+                else:
+                    cash_verdict = f"⚠️ 전세 시세 미확인 (참고 갭 범위 {gap_rng} · 브릿지 피크 {_fmt_man(bridge_cash_peak)} 기준 -{_fmt_man(abs(cash_diff))} 부족)"
+            elif not eligible and max_financing == 0:
                 cash_verdict = "🚫 전략 요건 미충족 (타 전략 검토)"
             elif key == "jeonse_126_leverage":
                 if cash_diff >= 0:
@@ -2070,7 +2910,13 @@ def evaluate_funding_strategies(
             else:
                 cash_verdict = f"⚠️ 현금 부족 (-{_fmt_man(abs(cash_diff))} 추가 조달 필요)"
         else:
-            if not eligible and max_financing == 0:
+            if key == "jeonse_126_leverage" and not jeonse_confirmed and not is_share:
+                scen_gaps = [sc["estimated_gap"] for sc in jeonse_scenarios]
+                gap_rng = f"{_fmt_man(min(scen_gaps))}~{_fmt_man(max(scen_gaps))}" if scen_gaps else "-"
+                cash_verdict = (
+                    f"전세 시세 미확인 (50~65% 참고 갭 {gap_rng} / 브릿지 피크 {_fmt_man(bridge_cash_peak)})"
+                )
+            elif not eligible and max_financing == 0:
                 cash_verdict = f"전액 자기자본 필요 ({_fmt_man(total_required_funds)})"
             elif key == "jeonse_126_leverage":
                 cash_verdict = (
@@ -2078,7 +2924,7 @@ def evaluate_funding_strategies(
                     f"(LTV {bridge_ltv_pct}% 기준)"
                 )
             else:
-                cash_verdict = f"최소 현금 {_fmt_man(effective_min_cash)} 필요 (입찰보증금 {required_deposit_pct}%={_fmt_man(required_bid_deposit)} 포함)"
+                cash_verdict = f"최소 현금 {_fmt_man(effective_min_cash)} 필요 ({'가정 ' if is_review_mode else ''}입찰보증금 {required_deposit_pct}%={_fmt_man(required_bid_deposit)} 포함)"
 
         item_payload: Dict[str, Any] = {
             "id": key,
@@ -2094,7 +2940,7 @@ def evaluate_funding_strategies(
             "sub_note": sub_note,
             "checkpoint": checkpoint,
             "cash_verdict": cash_verdict,
-            "simulation_blocked": is_share,
+            "simulation_blocked": is_share or is_area_blocked,
         }
         item_payload.update(extra_fields)
         evaluated_items.append(item_payload)
@@ -2126,12 +2972,31 @@ def evaluate_funding_strategies(
         "bridge_cash_peak": bridge_cash_peak,
         "unpaid_mgmt_accrual": mgmt_accrual,
         "auction_date_expiry": expiry_info,
+        "output_mode": expiry_info["output_mode"],
+        "is_review_mode": is_review_mode,
+        "closed_reason": expiry_info["closed_reason"],
+        "is_estimated_price": is_estimated_price,
+        "market_price_status": est_price_info["market_price_status"],
+        "price_verification_warning": est_price_info["verification_warning_flag"],
+        "ssot_exclusive_area_m2": ssot_area,
+        "area_verification_status": area_status,
+        "area_verification_warning": str(getattr(prop, "area_verification_warning", "") or ""),
+        "is_area_blocked": is_area_blocked,
+        "estimated_price_banner": est_price_info["banner"],
+        "estimated_price_reasons": est_price_info["reasons"],
+        "jeonse_confirmed": jeonse_confirmed,
+        "jeonse_status_label": (
+            "확인 완료" if jeonse_confirmed else "전세 시세 미확인(수동 조회 필요)"
+        ),
+        "jeonse_reference_scenarios": jeonse_scenarios,
         "is_share_auction": is_share,
         "is_share_sale": is_share,
+        "is_violation_building": is_violation,
+        "violation_building_note": (prop.bdsplanet.violation_building_note if prop.bdsplanet else ""),
         "filter_status": FILTER_STATUS_EXCLUDED_SHARE_SALE if is_share else prop.filter_status,
-        "simulation_blocked": is_share,
-        "loan_simulation_blocked": is_share,
-        "jeonse_126_simulation_blocked": is_share,
+        "simulation_blocked": is_share or is_area_blocked,
+        "loan_simulation_blocked": is_share or is_violation or is_area_blocked,
+        "jeonse_126_simulation_blocked": is_share or is_violation or is_area_blocked,
         "share_ratio_note": prop.share_ratio_note,
         "share_sale_reason": prop.share_sale_reason or prop.share_ratio_note,
         "share_sale_snippet": prop.share_sale_snippet,
@@ -2147,19 +3012,25 @@ def build_ai_discussion_text(
     strategies: Optional[Any] = None,
     available_cash: Optional[int] = None,
     annual_income: Optional[int] = None,
+    reference_date: Optional[date] = None,
+    exclude_closed_prompt: bool = False,
 ) -> str:
     """
     추출된 경매 매물의 상세 내용(사건개요, 권리/점유/미납관리비, 6대 부동산 플랫폼 교차 데이터,
     AI 추천 입찰가 3단계, 선택된 자금 유동성/대출 전략 시뮬레이션)을 제미나이(Gemini) 등 생성형 AI와
     심층 토론하기 좋은 구조화된 마크다운 텍스트로 변환합니다.
+    - 상태가 낙찰/취하/기각/변경/정지이거나 매각기일 < 기준일이면 자동으로 종료(복기) 모드로 전환됩니다.
+    - exclude_closed_prompt=True이면 종료(복기) 물건에 대한 상담 프롬프트 생성을 제외합니다.
     """
     rec = prop.recommendation
     pyeong = round(prop.exclusive_area_m2 / 3.3058, 1)
     min_bid_ratio = round((prop.min_bid_price / max(prop.appraisal_price, 1)) * 100, 1)
+    failed_info = resolve_failed_count_info(prop)
     liquidity = evaluate_funding_strategies(
         prop,
         strategies=strategies,
         available_cash=available_cash,
+        reference_date=reference_date,
         annual_income=annual_income,
     )
     selected_strats = liquidity["strategies"]
@@ -2169,21 +3040,65 @@ def build_ai_discussion_text(
         else "일반 자금조달"
     )
 
-    lines: List[str] = []
+    reg_info = liquidity["regulation_zone"]
+    expiry_info = liquidity["auction_date_expiry"]
+    is_review_mode = bool(liquidity.get("is_review_mode"))
+    is_estimated_price = bool(liquidity.get("is_estimated_price"))
+    est_banner = str(liquidity.get("estimated_price_banner") or "")
+    est_reasons = list(liquidity.get("estimated_price_reasons") or [])
+    jeonse_confirmed = bool(liquidity.get("jeonse_confirmed"))
+    jeonse_scenarios = list(liquidity.get("jeonse_reference_scenarios") or [])
+    mgmt_accrual = liquidity["unpaid_mgmt_accrual"]
+    est_tag = " *(추정)*" if is_estimated_price else ""
+    est_inline = " (추정)" if is_estimated_price else ""
 
-    if include_prompt:
+    effective_include_prompt = bool(include_prompt and not (is_review_mode and exclude_closed_prompt))
+
+    lines: List[str] = []
+    area_status = str(getattr(prop, "area_verification_status", AREA_STATUS_VERIFIED) or AREA_STATUS_VERIFIED)
+    is_area_blocked = area_status in (AREA_STATUS_UNVERIFIED, AREA_STATUS_SANITY_FAILED) or get_ssot_exclusive_area_m2(prop) <= 0.0
+    area_warn_text = str(getattr(prop, "area_verification_warning", "") or "")
+    if is_area_blocked:
+        p0_reason = area_warn_text or (
+            prop.sanity_warnings[0]
+            if prop.sanity_warnings
+            else f"🚨 [P0 · {area_status}] 전용면적 미검증 또는 평당가 이상치 감지 — 건축물대장·등기부 표제부 재조회 또는 수동 확인 필요"
+        )
+        lines.extend(
+            [
+                f"> **🚨 [P0 최우선 경고 · {area_status}] 면적 이상치/미검증으로 시세·관리비·입찰가 자동 계산 보류**",
+                f"> - **원인**: {p0_reason}",
+                "> - **조치 안내**: 건축물대장·등기부등본 표제부에서 정확한 전유부분 면적 및 대지권 비율을 확인한 뒤 면적을 재입력해 분석해 주세요.",
+                "",
+            ]
+        )
+
+    if effective_include_prompt:
         if prop.is_share_auction:
             lines.extend(
                 [
                     "# 🚨 [지분매각(공유지분) 특수 경매] 심층 리스크 분석 및 입찰 타당성 토론 요청",
                     "",
-                    f"> **⚠️ 핵심 경고 (지분매각 물건 — 절대 '싼 급매물'로 오판 금지!)**",
-                    f"> 본 매물은 **전체(100%) 소유권 매각이 아닌 지분매각(공유지분 경매) 물건(또는 지분매각 강력 의심 물건)**입니다.",
+                    "> **⚠️ 핵심 경고 (지분매각 물건 — 절대 '싼 급매물'로 오판 금지!)**",
+                    "> 본 매물은 **전체(100%) 소유권 매각이 아닌 지분매각(공유지분 경매) 물건(또는 지분매각 강력 의심 물건)**입니다.",
                     f"> - **감지 근거**: {prop.share_ratio_note}",
                     "> - 법원 감정가·최저매각가격이 주변 시세보다 낮아 보이는 것은 '초저가 급매물'이어서가 아니라 **일부 지분 비율(예: 1/2, 1/4 등)만 매각**되기 때문입니다.",
                     "> - **일반 주택담보대출·신생아특례·생애최초·경락잔금대출 및 전세보증보험(126%) 세팅이 원천 불가**하며, **공유자 우선매수신고권** 및 **공유물분할청구소송** 절차가 수반됩니다.",
                     "",
                     "당신은 **대한민국 부동산 경매·공유지분(지분매각) 특수물건·권리분석 및 소송/협상 전략 전문가**로서 아래 데이터를 면밀히 검토한 뒤, **지분 비율 대비 실제 가치, 공유자 우선매수 리스크, 전액 현금 투입 타당성, 지분 협상 및 공유물분할소송 출구 전략**에 대해 나와 심층 토론해 주세요.",
+                    "",
+                    "---",
+                    "",
+                ]
+            )
+        elif is_review_mode:
+            lines.extend(
+                [
+                    "# 📚 [종료(복기) 모드] 경매 매물 사후 복기 · 복기용 가정 시뮬레이션 분석",
+                    "",
+                    f"> **📌 종료(복기) 모드 자동 전환**: 본 매물은 **{expiry_info['closed_reason']}** 상태이므로 신규 입찰 대상이 아닙니다. 아래 수치는 사후 학습·검증을 위한 **복기용 가정 시뮬레이션**입니다.",
+                    "",
+                    "당신은 **대한민국 부동산 경매 사후 복기·데이터 검증 전문가**로서 아래 데이터를 검토하고, 모델 가정치와 실제 시세/경매 결과의 괴리 요인 및 향후 유사 물건 입찰 시 유의점을 복기 관점에서 분석해 주세요.",
                     "",
                     "---",
                     "",
@@ -2201,11 +3116,15 @@ def build_ai_discussion_text(
                     "",
                 ]
             )
+    elif is_review_mode and exclude_closed_prompt:
+        lines.extend(
+            [
+                f"> **📚 [종료(복기) 모드 — 상담 프롬프트 생성 제외]** 본 매물은 **{expiry_info['closed_reason']}** 상태이므로 신규 입찰 상담 프롬프트 생성 대상에서 제외되었습니다.",
+                "",
+            ]
+        )
 
     case_item_label = f"{prop.case_no} (물건번호 {prop.item_no})"
-    reg_info = liquidity["regulation_zone"]
-    expiry_info = liquidity["auction_date_expiry"]
-    mgmt_accrual = liquidity["unpaid_mgmt_accrual"]
     sale_type_str = (
         f"🚨 **지분매각 (공유지분 경매)** — {prop.share_ratio_note}"
         if prop.is_share_auction
@@ -2222,31 +3141,91 @@ def build_ai_discussion_text(
             lines.append(f"> - {sw}")
         lines.append("")
 
-    if expiry_info["is_expired"]:
+    if is_review_mode:
+        win_extra = (
+            f" · 실제 낙찰가 **{_fmt_man(prop.winning_bid_price)}**"
+            if prop.winning_bid_price
+            else ""
+        )
         lines.extend(
             [
-                f"> **⏰ 매각기일 경과 주의 ({prop.auction_date} < 오늘 {expiry_info['reference_date']}, {expiry_info['days_elapsed']}일 경과)**",
+                f"> **⏰ 종료(복기) 모드 ({expiry_info['closed_reason']}{win_extra})**",
                 f"> {expiry_info['warning_message']}",
                 "",
             ]
         )
+
+    if is_estimated_price:
+        lines.extend(
+            [
+                f"> **{est_banner}**",
+                f"> - 추정치 판정 근거: {', '.join(est_reasons) if est_reasons else '실거래/디스코 API 미연동'}",
+                "",
+            ]
+        )
+
+    failed_line = f"{prop.auction_date} ({failed_info['display_label']})"
+    if failed_info["warning"]:
+        failed_line += f" — ⚠️ {failed_info['warning']}"
+    if expiry_info["is_expired"]:
+        failed_line += " — ⚠️ 기일경과(종료/복기 모드)"
+
     lawd_suffix = f", 법정동코드 {reg_info['lawd_cd']}" if reg_info.get("lawd_cd") else ""
+    attractive_status_str = (
+        "✅ 선정 (핵심 조건 및 기일 검증 충족)"
+        if prop.is_attractive
+        else (
+            "⏸️ 선정 보류 (실거래 API 미연동 추정치 기반 — 실거래 확인 필요)"
+            if is_estimated_price and not is_review_mode
+            else "🚫 필터 제외 대상 (종료/기일경과/지분매각/조건 미충족)"
+        )
+    )
+    score_note = " *(추정치 기반 감점/보류 적용)*" if is_estimated_price else ""
+    ssot_disp_area = get_ssot_exclusive_area_m2(prop)
+    ssot_area_str = (
+        f"{ssot_disp_area}㎡ (약 {round(ssot_disp_area / 3.3058, 1)}평)"
+        if ssot_disp_area > 0
+        else f"⚠️ 미확인 ({AREA_STATUS_UNVERIFIED} · 건축물대장/등기부 표제부 재조회 필요)"
+    )
+    if is_area_blocked and ssot_disp_area > 0:
+        ssot_area_str += f" — 🚨 [{area_status}]"
+    land_share_str = (
+        f"{prop.land_share_m2}㎡"
+        if prop.land_share_m2 > 0
+        else "미확인 (건축물대장·등기부 표제부 확인 필요)"
+    )
     lines.extend(
         [
             f"## 1. 경매 사건 기본 개요 [{case_item_label}]",
+            f"- **출력 모드**: {'📚 종료(복기) 모드 (복기용 가정 시뮬레이션)' if is_review_mode else '🟢 활성 입찰 검토 모드'}",
+            f"- **시세 검증 상태**: {'⚠️ 시세 검증 필요 (시세 미검증)' if is_estimated_price else '✅ 검증 완료 (실거래·디스코 확인)'}",
             f"- **사건번호 / 물건번호**: [{case_item_label}] ({prop.court_name} · 법원코드 {prop.court_code})",
             f"- **매각 형태 (지분 여부)**: {sale_type_str}",
             f"- **규제지역 판별**: **{reg_info['zone_label']}** ({reg_info['district_name']}{lawd_suffix})",
             f"- **물건종류 / 진행상태**: {prop.property_type} (재검증: {prop.naver_land.verification_source or '네이버부동산·건축물대장 확인 완료'}) / {prop.status}",
             f"- **소재지 주소**: {prop.address}",
-            f"- **면적 정보**: 전용면적 {prop.exclusive_area_m2}㎡ (약 {pyeong}평) / 대지권 {prop.land_share_m2}㎡",
-            f"- **매각기일 / 유찰횟수**: {prop.auction_date} ({prop.failed_count}회 유찰)" + (" — ⚠️ 기일경과(최신결과 재조회 필수)" if expiry_info["is_expired"] else ""),
+            f"- **면적 정보 (대법원 SSOT 기준)**: 전용면적 {ssot_area_str} / 대지권 {land_share_str}",
+            f"- **매각기일 / 유찰횟수**: {failed_line}",
             f"- **법원 감정가**: {_fmt_man(prop.appraisal_price)} ({prop.appraisal_price:,}원)",
             f"- **최저매각가격**: {_fmt_man(prop.min_bid_price)} ({prop.min_bid_price:,}원, 감정가 대비 {min_bid_ratio}%)",
+        ]
+    )
+    if prop.area_matching_warnings:
+        lines.append("- **⚠️ 외부 시세/혼합단지 면적 불일치 매칭 폐기 로그**:")
+        for aw in prop.area_matching_warnings:
+            lines.append(f"  - {aw}")
+    if prop.winning_bid_price:
+        lines.append(
+            f"- **실제 낙찰가**: {_fmt_man(prop.winning_bid_price)} ({prop.winning_bid_price:,}원"
+            + (f", 감정가 대비 {prop.winning_bid_ratio}%" if prop.winning_bid_ratio else "")
+            + ")"
+        )
+    lines.extend(
+        [
             "",
             "## 2. 핵심 필터 검증 및 매력도 판정",
-            f"- **매력 매물 선정 여부**: {'✅ 선정 (핵심 조건 및 기일 검증 충족)' if prop.is_attractive else '🚫 필터 제외 대상 (기일경과/지분매각/조건 미충족)'}",
-            f"- **종합 매력도 점수**: {prop.attractiveness_score}점 / 100점",
+            f"- **매력 매물 선정 여부**: {attractive_status_str}",
+            f"- **종합 매력도 점수**: {prop.attractiveness_score}점 / 100점{score_note}",
         ]
     )
 
@@ -2270,21 +3249,38 @@ def build_ai_discussion_text(
             f"- **매수인 인수 권리 금액**: {_fmt_man(prop.assumed_rights_amount)} ({prop.assumed_rights_amount:,}원)",
             "",
             "### (3) 미납 관리비 및 부대비용 (잔금·명도 시점 누적액 추산 반영)",
-            f"- **현황조사 시점 미납 관리비**: {_fmt_man(prop.unpaid_mgmt_fee)} ({mgmt_accrual['base_unpaid_months']}개월 연체, 월평균 약 {_fmt_man(mgmt_accrual['monthly_avg_fee'])})",
-            f"- **잔금·명도(2~3개월) 추가 누적 추산**: +{_fmt_man(mgmt_accrual['additional_accrual_min'])} ~ +{_fmt_man(mgmt_accrual['additional_accrual_max'])} → 잔금시점 총 예상 미납액 {_fmt_man(mgmt_accrual['projected_total_min'])} ~ {_fmt_man(mgmt_accrual['projected_total_max'])}",
-            f"- **미납 관리비 상세 안내**: {prop.unpaid_mgmt_note}",
         ]
     )
-    if mgmt_accrual["includes_winter"]:
-        lines.append(f"- **동절기(11~3월) 난방비 할증 안내**: {mgmt_accrual['winter_note']}")
-
-    if rec:
+    if mgmt_accrual.get("is_area_suspended") or is_area_blocked:
         lines.extend(
             [
-                f"- **공용부분(75%) 인수 예상액 (잔금·명도 누적 및 유동성 버퍼 반영)**: -{_fmt_man(max(rec.assumed_unpaid_mgmt_fee, mgmt_accrual['liquidity_buffer_common_fee']))} *(현황조사 시점 단순 75% {_fmt_man(mgmt_accrual['base_common_75'])} → 누적 반영 {_fmt_man(mgmt_accrual['projected_common_min'])}~{_fmt_man(mgmt_accrual['liquidity_buffer_common_fee'])})*",
-                f"- **소유자 명도협의금 및 취득세 등 부대비용 추정**: -{_fmt_man(rec.estimated_eviction_and_tax)}",
+                f"- **현황조사 시점 미납 관리비**: {_fmt_man(prop.unpaid_mgmt_fee)} (면적 비례 추정 중단)",
+                f"- **월관리비·동절기 할증·공용부분 누적 추산**: **{MGMT_FEE_UNVERIFIED_AREA_HOLD_MSG}**",
+                f"- **미납 관리비 상세 안내**: {MGMT_FEE_UNVERIFIED_AREA_HOLD_MSG}",
             ]
         )
+    else:
+        lines.extend(
+            [
+                (
+                    f"- **현황조사 시점 미납 관리비**: {_fmt_man(prop.unpaid_mgmt_fee)} ({mgmt_accrual['base_unpaid_months']}개월 연체, 월평균 약 {_fmt_man(mgmt_accrual['monthly_avg_fee'])})"
+                    + (f" **{mgmt_accrual['estimate_badge']}**" if mgmt_accrual.get("estimate_badge") else "")
+                ),
+                f"- **잔금·명도(2~3개월) 추가 누적 추산**: +{_fmt_man(mgmt_accrual['additional_accrual_min'])} ~ +{_fmt_man(mgmt_accrual['additional_accrual_max'])} → 잔금시점 총 예상 미납액 {_fmt_man(mgmt_accrual['projected_total_min'])} ~ {_fmt_man(mgmt_accrual['projected_total_max'])}",
+                f"- **미납 관리비 상세 안내**: {prop.unpaid_mgmt_note}"
+                + (f" ({mgmt_accrual['estimate_badge']})" if mgmt_accrual.get("estimate_badge") else ""),
+            ]
+        )
+        if mgmt_accrual["includes_winter"]:
+            lines.append(f"- **동절기(11~3월) 난방비 할증 안내**: {mgmt_accrual['winter_note']}")
+
+        if rec:
+            lines.extend(
+                [
+                    f"- **공용부분(75%) 인수 예상액 (잔금·명도 누적 및 유동성 버퍼 반영)**: -{_fmt_man(max(rec.assumed_unpaid_mgmt_fee, mgmt_accrual['liquidity_buffer_common_fee']))} *(현황조사 시점 단순 75% {_fmt_man(mgmt_accrual['base_common_75'])} → 누적 반영 {_fmt_man(mgmt_accrual['projected_common_min'])}~{_fmt_man(mgmt_accrual['liquidity_buffer_common_fee'])})*",
+                    f"- **소유자 명도협의금 및 취득세 등 부대비용 추정**: -{_fmt_man(rec.estimated_eviction_and_tax)}",
+                ]
+            )
 
     hidden_risks = build_hidden_risk_checklist(prop)
     if hidden_risks:
@@ -2297,27 +3293,76 @@ def build_ai_discussion_text(
         for hr in hidden_risks:
             lines.append(f"- {hr}")
 
+    eff_cap_tuple = get_effective_jeonse_leverage_cap(prop)
+    eff_jeonse_cap = eff_cap_tuple[0]
+    eff_jeonse_note = eff_cap_tuple[3]
+    est_detect = detect_estimated_price_sources(prop)
+    disco_est_tag = " *(추정 · 미연동)*" if est_detect["disco_is_estimated"] else ""
+    molit_est_tag = " *(추정 · 미연동)*" if est_detect["molit_is_estimated"] else ""
+
     lines.extend(
         [
             "",
             "## 4. 6대 부동산 플랫폼 교차 분석 데이터",
             "### ① 디스코 (인근 실제 매각/실거래 데이터)",
-            f"- **인근 유사 매물 실매각가 평균**: {_fmt_man(prop.disco.nearby_sold_price_avg)} (평당 {_fmt_man(prop.disco.price_per_pyeong)})",
+            f"- **인근 유사 매물 실매각가 평균**: {_fmt_man(prop.disco.nearby_sold_price_avg)}{disco_est_tag} (평당 {_fmt_man(prop.disco.price_per_pyeong)})",
             f"- **최근 매각 사례**: {prop.disco.recent_sold_case} (기준 매물 반경 {prop.disco.distance_m}m)",
             "",
             f"### ② 국토부 실거래가 ({prop.molit.dong_name}, 법정동코드 {prop.molit.lawd_cd}{f' / {prop.molit.bjdong_cd}' if prop.molit.bjdong_cd else ''})",
             f"- **수집 거래 건수**: 최근 {prop.molit.total_tx_count}건 ({prop.molit.recent_trend})",
-            f"- **유사 면적 실거래 평균가**: {_fmt_man(prop.molit.similar_area_avg_price)}",
-            f"- **실거래 가격 범위**: 최저 {_fmt_man(prop.molit.min_deal_price)} ~ 최고 {_fmt_man(prop.molit.max_deal_price)}",
+            f"- **유사 면적 실거래 평균가**: {_fmt_man(prop.molit.similar_area_avg_price)}{molit_est_tag}",
+            f"- **실거래 가격 범위**: 최저 {_fmt_man(prop.molit.min_deal_price)} ~ 최고 {_fmt_man(prop.molit.max_deal_price)}{molit_est_tag}",
         ]
     )
+    if getattr(prop.molit, "mismatch_diagnostic", ""):
+        lines.append(
+            f"- **🔍 실거래 매칭 실패 진단 (면적 미스매치 확인)**: {prop.molit.mismatch_diagnostic}"
+        )
 
     if prop.molit.transactions:
-        lines.append("- **주요 실거래 표본 내역**:")
+        lines.append("- **주요 매매 실거래 표본 내역**:")
         for tx in prop.molit.transactions:
             lines.append(
                 f"  - [{tx.contract_date}] {tx.building_name} (전용 {tx.exclusive_area_m2}㎡, {tx.floor}층): {_fmt_man(tx.deal_amount)}"
             )
+    if prop.molit.jeonse_tx_count > 0:
+        new_j_str = (
+            f" / 신규계약 평균 {_fmt_man(prop.molit.jeonse_new_contract_avg)}"
+            if prop.molit.jeonse_new_contract_avg > 0
+            else ""
+        )
+        lines.append(
+            f"- **국토부 순수 전세 실거래(월세=0, SSOT ±5㎡ 일치)**: 최근 {prop.molit.jeonse_tx_count}건 — "
+            f"평균 {_fmt_man(prop.molit.jeonse_avg_deposit)}{new_j_str} "
+            f"(범위 {_fmt_man(prop.molit.jeonse_min_deposit)} ~ {_fmt_man(prop.molit.jeonse_max_deposit)})"
+        )
+        for jtx in prop.molit.jeonse_transactions[:5]:
+            ct_tag = f", {jtx.contract_type}" if jtx.contract_type else ""
+            lines.append(
+                f"  - [{jtx.contract_date}] {jtx.building_name} (전용 {jtx.exclusive_area_m2}㎡, {jtx.floor}층{ct_tag}): 전세 {_fmt_man(jtx.deposit_amount)}"
+            )
+
+    bld_reg_status = (
+        f"🚨 **위반건축물 등재 확인** ({prop.bdsplanet.violation_building_note or '건축물대장 표제부 위반 감지'})"
+        if prop.bdsplanet.is_violation_building
+        else (
+            "✅ 정상 (국토부 건축물대장 위반건축물 미등재 확인)"
+            if prop.bdsplanet.building_registry_verified
+            else "미조회 (입찰 전 건축물대장 위반건축물 표기 수동 확인 권장)"
+        )
+    )
+    kapt_extra_lines: List[str] = []
+    if prop.bdsplanet.kapt_verified or prop.bdsplanet.heating_type or prop.bdsplanet.total_parking_count > 0 or prop.bdsplanet.kapt_monthly_common_mgmt_fee > 0:
+        k_parts: List[str] = []
+        if prop.bdsplanet.heating_type:
+            k_parts.append(f"난방방식: {prop.bdsplanet.heating_type}")
+        if prop.bdsplanet.total_parking_count > 0:
+            pph = f" (세대당 {prop.bdsplanet.parking_per_household:.2f}대)" if prop.bdsplanet.parking_per_household > 0 else ""
+            k_parts.append(f"총 주차: {prop.bdsplanet.total_parking_count:,}대{pph}")
+        if prop.bdsplanet.kapt_monthly_common_mgmt_fee > 0:
+            k_parts.append(f"K-apt 공식 월평균 공용관리비: {_fmt_man(prop.bdsplanet.kapt_monthly_common_mgmt_fee)}")
+        if k_parts:
+            kapt_extra_lines.append(f"- **K-apt 공동주택 공식 정보**: {' / '.join(k_parts)}")
 
     lines.extend(
         [
@@ -2327,35 +3372,61 @@ def build_ai_discussion_text(
             f"- **정비구역 명칭 / 진행단계**: {prop.asil.redev_zone_name} / {prop.asil.redev_stage}",
             f"- **아실 상세 코멘트**: {prop.asil.asil_case_summary}",
             "",
-            "### ④ 부동산플래닛 (건물 연식 및 물리적 현황)",
+            "### ④ 부동산플래닛 · 국토부 건축물대장 · K-apt (건물 연식 · 위반건축물 · 단지 스펙)",
             f"- **준공연도 / 사용승인일**: {prop.bdsplanet.built_year}년 ({prop.bdsplanet.approval_date}) — 현재 {prop.bdsplanet.building_age_years}년차",
             f"- **연식 상태 등급**: {prop.bdsplanet.age_condition_grade}",
-            f"- **규모 및 구조**: 총 {prop.bdsplanet.total_floors}층 / {prop.bdsplanet.structure_type}",
+            f"- **규모 및 구조**: 총 {prop.bdsplanet.total_floors}층 / {prop.bdsplanet.structure_type}"
+            + (f" / {prop.bdsplanet.household_count:,}세대" if prop.bdsplanet.household_count > 0 else ""),
+            f"- **건축물대장 위반건축물 여부**: {bld_reg_status}",
+            *kapt_extra_lines,
             "",
             "### ⑤ 공시가격알리미 & 시장 전세가 교차 (전세보증보험 126% 한도 vs 실제 전세 레버리지 상한)",
-            f"- **{prop.official_price.reference_year}년 공시가격**: {_fmt_man(prop.official_price.official_price)}",
+            f"- **{prop.official_price.reference_year}년 공시가격**: {_fmt_man(prop.official_price.official_price)}{est_tag}",
             (
                 "- **전세보증보험 가입 한도 (공시가 × 126%)**: 🚫 **시뮬레이션 차단 (EXCLUDED_SHARE_SALE — 지분매각 물건)**"
                 if (prop.is_share_sale or prop.is_share_auction)
-                else f"- **전세보증보험 가입 한도 (공시가 × 126%)**: {_fmt_man(prop.official_price.jeonse_insurance_limit)}"
+                else (
+                    "- **전세보증보험 가입 한도 (공시가 × 126%)**: 🚨 **가입 불가 (건축물대장 위반건축물 등재)**"
+                    if prop.bdsplanet.is_violation_building
+                    else f"- **전세보증보험 가입 한도 (공시가 × 126%)**: {_fmt_man(prop.official_price.jeonse_insurance_limit)}{est_tag}"
+                )
             ),
-            f"- **실효 전세 레버리지 상한선 (min[보증보험126%, 시장전세호가])**: **{_fmt_man(get_effective_jeonse_leverage_cap(prop)[0])}** ({get_effective_jeonse_leverage_cap(prop)[3]})",
+            (
+                "- **실효 전세 레버리지 상한선**: 🚨 **차단 (건축물대장 위반건축물 등재 — HUG 126% 보증보험·전세대출 불가)**"
+                if prop.bdsplanet.is_violation_building
+                else (
+                    "- **실효 전세 레버리지 상한선**: **전세 시세 미확인(수동 조회 필요)** *(실제 전세 표본 0건 또는 API 미연동 — 매매가×일괄비율 확정 금지)*"
+                    if (not prop.is_share_sale and not prop.is_share_auction and not jeonse_confirmed)
+                    else f"- **실효 전세 레버리지 상한선 (min[보증보험126%, 실전 전세가])**: **{_fmt_man(eff_jeonse_cap)}** ({eff_jeonse_note})"
+                )
+            ),
             (
                 "- **무피/초소액 갭투자 가능 여부**: 🚫 **불가 (지분매각 물건 — 전세 세팅 및 126% 보증보험 시뮬레이션 차단)**"
                 if (prop.is_share_sale or prop.is_share_auction)
-                else f"- **무피/초소액 갭투자 가능 여부**: {'💎 가능 (적정 추천 입찰가가 실효 전세상한 이하)' if prop.official_price.can_zero_gap_invest else '자기자본 일부 투입 필요 (추천 입찰가가 실효 전세상한 초과)'}"
+                else (
+                    "- **무피/초소액 갭투자 가능 여부**: ⚠️ **판정 보류 — 전세 시세 미확인(수동 조회 필요)** *(아래 50%/60%/65% 참고 시나리오 참조)*"
+                    if not jeonse_confirmed
+                    else f"- **무피/초소액 갭투자 가능 여부**: {'💎 가능 (가정 기준가가 실효 전세상한 이하)' if (prop.official_price.can_zero_gap_invest and is_review_mode) else ('💎 가능 (적정 추천 입찰가가 실효 전세상한 이하)' if prop.official_price.can_zero_gap_invest else '자기자본 일부 투입 필요 (실효 전세상한 초과)')}"
+                )
             ),
             "",
             "### ⑥ 네이버부동산 (현재 시장 매매/전세 호가 및 물건종류 재검증)",
             f"- **대상 단지/구역명**: {prop.naver_land.complex_or_area_name} (현재 활성 매물 {prop.naver_land.active_listing_count}건)",
             f"- **네이버부동산·단지정보 재검증 물건종류**: {prop.naver_land.verified_property_type or prop.property_type} ({prop.naver_land.verification_source or '확인 완료'})",
-            f"- **매매 최저 호가 / 평균 호가**: 최저 {_fmt_man(prop.naver_land.asking_sale_min)} / 평균 {_fmt_man(prop.naver_land.asking_sale_avg)}",
-            f"- **전세 평균 호가**: {_fmt_man(prop.naver_land.asking_jeonse_avg)}",
+            (
+                "- **매매 최저 호가 / 평균 호가**: 미확인(수동 조회 필요)"
+                if prop.naver_land.asking_sale_min <= 0 and prop.naver_land.asking_sale_avg <= 0
+                else f"- **매매 최저 호가 / 평균 호가**: 최저 {_fmt_man(prop.naver_land.asking_sale_min)} / 평균 {_fmt_man(prop.naver_land.asking_sale_avg)}{est_tag}"
+            ),
+            (
+                "- **전세 평균 호가**: **전세 시세 미확인(수동 조회 필요)** *(실제 전세 매물/실거래 표본 0건 또는 API 미연동)*"
+                if not jeonse_confirmed
+                else f"- **전세 평균 호가**: {_fmt_man(prop.naver_land.asking_jeonse_avg)}"
+            ),
         ]
     )
 
     if rec:
-        eff_jeonse_cap = get_effective_jeonse_leverage_cap(prop)[0]
         self_cap = max(
             0,
             rec.optimal_bid
@@ -2363,34 +3434,70 @@ def build_ai_discussion_text(
             + rec.estimated_eviction_and_tax
             - eff_jeonse_cap,
         )
-        lines.extend(
-            [
-                "",
-                "## 5. AuctionRadar 입찰가 3단계 추천 및 예상 안전마진",
-            ]
+        sec5_title = (
+            "## 5. 📚 [복기용 가정 시뮬레이션] 모델 기준가 3단계 및 가상 안전마진"
+            if is_review_mode
+            else "## 5. AuctionRadar 입찰가 3단계 추천 및 예상 안전마진"
         )
+        lines.extend(["", sec5_title])
+        if is_estimated_price:
+            lines.append(f"> **{est_banner}**")
+        if is_review_mode:
+            lines.append(
+                f"> 📌 **복기용 가정 시뮬레이션**: 종료({expiry_info['closed_reason']}) 물건이므로 신규 입찰 추천이 아닌 사후 검증용 가정 수치입니다."
+            )
         if prop.is_share_auction:
             lines.append(
                 "> ⚠️ **지분매각 산정 주의**: 아래 수치는 100% 일반 매각 모델 기반의 단순 참고치입니다. "
                 "지분매각 물건은 **실제 전체 시세 × 매각 지분 비율**을 먼저 산출한 뒤, **공유지분 환금성·소송 할인율(통상 15~30% 추가 할인)**을 적용해 보수적으로 입찰가를 재산정해야 합니다."
             )
+        bid_stage_header = (
+            "- **복기용 가정 시뮬레이션 기준가**:"
+            if is_review_mode
+            else ("- **단계별 참고 입찰가 (추정치 기반 — 실제 입찰가 산정 불가)**:" if is_estimated_price else "- **단계별 추천 입찰가**:")
+        )
+        opt_label = (
+            f"⭐ 복기용 가정 기준가{est_inline} (모델 산출, 가상 낙찰확률 {rec.optimal_win_prob}%)"
+            if is_review_mode
+            else (
+                f"⭐ 참고 적정 기준가 (추정, 예상 낙찰확률 {rec.optimal_win_prob}%)"
+                if is_estimated_price
+                else f"⭐ 적정 추천 입찰가 (최적 균형, 예상 낙찰확률 {rec.optimal_win_prob}%)"
+            )
+        )
+        margin_label = (
+            f"가정 기준가 적용 시 복기용 순안전마진{est_inline}"
+            if is_review_mode
+            else f"적정가 낙찰 시 예상 순안전마진(순수익){est_inline}"
+        )
         lines.extend(
             [
-                f"- **6대 플랫폼 교차 추정 기준 시세**: {_fmt_man(rec.estimated_market_value)} ({rec.estimated_market_value:,}원)",
+                f"- **6대 플랫폼 교차 추정 기준 시세{est_inline}**: {_fmt_man(rec.estimated_market_value)} ({rec.estimated_market_value:,}원){est_tag}",
                 f"- **참조한 유사 조건 과거 낙찰 사례 수**: {rec.similar_cases_count}건",
-                "- **단계별 추천 입찰가**:",
-                f"  1. **보수적 입찰가 (고마진형, 예상 낙찰확률 {rec.conservative_win_prob}%)**: {_fmt_man(rec.conservative_bid)} ({rec.conservative_bid:,}원)",
-                f"  2. **⭐ 적정 추천 입찰가 (최적 균형, 예상 낙찰확률 {rec.optimal_win_prob}%)**: {_fmt_man(rec.optimal_bid)} ({rec.optimal_bid:,}원) — 감정가 대비 {rec.optimal_ratio_to_appraisal}% / 추정시세 대비 {rec.optimal_ratio_to_market}%",
-                f"  3. **공격형 입찰가 (낙찰우선형, 예상 낙찰확률 {rec.aggressive_win_prob}%)**: {_fmt_man(rec.aggressive_bid)} ({rec.aggressive_bid:,}원)",
-                f"- **적정가 낙찰 시 예상 순안전마진(순수익)**: +{_fmt_man(rec.expected_net_profit)} (공용 미납관리비 {_fmt_man(rec.assumed_unpaid_mgmt_fee)} 및 명도·취득세 {_fmt_man(rec.estimated_eviction_and_tax)} 차감 후)",
-                (
-                    "- **전세 세팅 가능 여부**: 🚫 **지분매각 물건으로 단독 전세 임대 및 전세보증보험(126%) 세팅 불가 (전액 자기자본 필요)**"
-                    if prop.is_share_auction
-                    else f"- **전세 세팅(실효 전세상한 {_fmt_man(eff_jeonse_cap)}) 시 최종 묶이는 예상 자기자본(갭)**: {_fmt_man(self_cap)} *(단, 잔금일~명도완료 전까지는 경락잔금대출 외 순현금 브릿지 필요)*"
-                ),
-                "- **입찰가 산정 세부 근거**:",
+                bid_stage_header,
+                f"  1. **보수적 {'가정가' if is_review_mode else '입찰가'}{est_inline} (고마진형, {'가상' if is_review_mode else '예상'} 낙찰확률 {rec.conservative_win_prob}%)**: {_fmt_man(rec.conservative_bid)} ({rec.conservative_bid:,}원)",
+                f"  2. **{opt_label}**: {_fmt_man(rec.optimal_bid)} ({rec.optimal_bid:,}원) — 감정가 대비 {rec.optimal_ratio_to_appraisal}% / 추정시세 대비 {rec.optimal_ratio_to_market}%",
+                f"  3. **공격형 {'가정가' if is_review_mode else '입찰가'}{est_inline} (낙찰우선형, {'가상' if is_review_mode else '예상'} 낙찰확률 {rec.aggressive_win_prob}%)**: {_fmt_man(rec.aggressive_bid)} ({rec.aggressive_bid:,}원)",
+                f"- **{margin_label}**: +{_fmt_man(rec.expected_net_profit)} (공용 미납관리비 {_fmt_man(rec.assumed_unpaid_mgmt_fee)} 및 명도·취득세 {_fmt_man(rec.estimated_eviction_and_tax)} 차감 후)",
             ]
         )
+        if prop.is_share_auction:
+            lines.append(
+                "- **전세 세팅 가능 여부**: 🚫 **지분매각 물건으로 단독 전세 임대 및 전세보증보험(126%) 세팅 불가 (전액 자기자본 필요)**"
+            )
+        elif not jeonse_confirmed:
+            lines.append(
+                "- **전세 세팅 및 최종 자기자본(갭)**: ⚠️ **전세 시세 미확인(수동 조회 필요)** — 아래 참고용 전세가율 시나리오(50% / 60% / 65%) 확인"
+            )
+            for sc in jeonse_scenarios:
+                lines.append(
+                    f"  - 참고 시나리오 [{sc['label']}]: 가정 전세가 {_fmt_man(sc['assumed_jeonse'])}{est_inline} (126%캡 반영 {_fmt_man(sc['effective_jeonse'])}) → 예상 최종 갭 **{_fmt_man(sc['estimated_gap'])}**"
+                )
+        else:
+            lines.append(
+                f"- **전세 세팅(실효 전세상한 {_fmt_man(eff_jeonse_cap)}) 시 최종 묶이는 예상 자기자본(갭)**: {_fmt_man(self_cap)} *(단, 잔금일~명도완료 전까지는 경락잔금대출 외 순현금 브릿지 필요)*"
+            )
+        lines.append(f"- **{'복기용 기준가' if is_review_mode else '입찰가'} 산정 세부 근거**:")
         for r in rec.rationale:
             lines.append(f"  - {r}")
     elif not prop.sanity_check_passed:
@@ -2444,14 +3551,38 @@ def build_ai_discussion_text(
                 )
             )
         )
+        sec6_title = (
+            "## 6. 📚 [복기용 가정 시뮬레이션] 자금 유동성 및 대출·레버리지 사후 검토"
+            if is_review_mode
+            else "## 6. 💰 자금 유동성 확인 및 가용 대출·레버리지 전략 분석"
+        )
+        lines.extend(["", sec6_title])
+        if is_estimated_price:
+            lines.append(f"> **{est_banner}**")
+        if is_review_mode:
+            lines.append(
+                "> 📌 **복기용 가정 시뮬레이션**: 종료된 경매 물건에 대한 사후 가정 자금 흐름입니다."
+            )
+        cash_step1_label = (
+            f"① 복기용 가정 입찰보증금 ({dep_label})"
+            if is_review_mode
+            else f"① 입찰 당일 필수 현금 ({dep_label})"
+        )
+        cash_step2_label = (
+            f"② 복기용 가정 기준가 적용 시 총 소요 자금 (가정 기준가 {_fmt_man(liquidity['target_bid'])}{est_inline} + 누적 관리비·명도·취득세 {_fmt_man(liquidity['add_costs'])})"
+            if is_review_mode
+            else (
+                f"② 참고 기준가 적용 시 총 필요 자금 (참고 기준가 {_fmt_man(liquidity['target_bid'])} 추정 + 누적 관리비·명도·취득세 {_fmt_man(liquidity['add_costs'])})"
+                if is_estimated_price
+                else f"② 적정가 낙찰 시 총 필요 자금 (적정 추천 입찰가 {_fmt_man(liquidity['target_bid'])} + 누적 관리비·명도·취득세 {_fmt_man(liquidity['add_costs'])})"
+            )
+        )
         lines.extend(
             [
-                "",
-                "## 6. 💰 자금 유동성 확인 및 가용 대출·레버리지 전략 분석",
                 f"- **규제지역 기준**: **{reg_info['zone_label']}** ({reg_info['district_name']}) — 생애최초 LTV {int(reg_info['first_time_ltv']*100)}% / 일반 경락잔금대출 LTV {liquidity['bridge_loan_ltv_pct']}%{reg_cap_str}",
                 dsr_line,
                 f"- **검토 대상 전략 ({len(selected_strats)}개 선택)**: {', '.join(s['name'] for s in selected_strats)}",
-                f"- **① 입찰 당일 필수 현금 ({dep_label})**: **{_fmt_man(req_dep_amt)}** ({req_dep_amt:,}원)",
+                f"- **{cash_step1_label}**: **{_fmt_man(req_dep_amt)}** ({req_dep_amt:,}원)",
             ]
         )
         if liquidity.get("is_resale_auction"):
@@ -2463,12 +3594,18 @@ def build_ai_discussion_text(
                 f"  - 🚨 **재매각 특별매각조건 해당 시 입찰보증금 상향 주의 (최저가의 20%~30%)**: **{_fmt_man(liquidity['bid_deposit_20pct'])} ~ {_fmt_man(liquidity['bid_deposit_30pct'])}** 현금 수표 준비 필수 (매각물건명세서 특별매각조건 확인)"
             )
         lines.append(
-            f"- **② 적정가 낙찰 시 총 필요 자금 (적정 추천 입찰가 {_fmt_man(liquidity['target_bid'])} + 누적 관리비·명도·취득세 {_fmt_man(liquidity['add_costs'])})**: **{_fmt_man(liquidity['total_required_funds'])}** ({liquidity['total_required_funds']:,}원)"
+            f"- **{cash_step2_label}**: **{_fmt_man(liquidity['total_required_funds'])}** ({liquidity['total_required_funds']:,}원)"
         )
         if not liquidity.get("is_share_sale"):
             lines.append(
                 f"- **③ 전세 세팅 시 명도 전 브릿지 구간 실제 현금 피크 (일반 경락대출 LTV {liquidity['bridge_loan_ltv_pct']}% = {_fmt_man(liquidity['bridge_loan_max'])} 차감)**: **{_fmt_man(liquidity['bridge_cash_peak'])}** ({liquidity['bridge_cash_peak']:,}원)"
             )
+            if not jeonse_confirmed and jeonse_scenarios:
+                lines.append("- **④ 전세 시세 미확인(수동 조회 필요) — 참고용 전세가율 시나리오별 갭 비교**:")
+                for sc in jeonse_scenarios:
+                    lines.append(
+                        f"  - {sc['label']}: 가정 전세가 {_fmt_man(sc['assumed_jeonse'])}{est_inline} (126%캡 적용 {_fmt_man(sc['effective_jeonse'])}) → 예상 최종 갭 **{_fmt_man(sc['estimated_gap'])}**"
+                    )
         if available_cash is not None and available_cash > 0:
             lines.append(
                 f"- **💵 현재 보유 가용 현금(자기자본 설정값)**: **{_fmt_man(available_cash)}** ({available_cash:,}원)"
@@ -2477,18 +3614,28 @@ def build_ai_discussion_text(
         lines.extend(
             [
                 "",
-                "### 📊 선택 전략별 매물 요건 부합 여부 · 예상 한도 · 필요 현금 유동성 비교표",
+                "### 📊 선택 전략별 매물 요건 부합 여부 · 예상 한도 · 필요 현금 유동성 비교표"
+                + (" (복기용 가정)" if is_review_mode else ""),
                 "| 전략 수단 | 매물 요건 판정 (면적/가격/지역/종류) | 예상 최대 조달(대출/전세) 한도 | 잔금 시 필요 자기자본 | 유동성 종합 판정 |",
                 "| :--- | :--- | :--- | :--- | :--- |",
             ]
         )
         for s in selected_strats:
+            max_fin_str = (
+                "미확인(수동조회)"
+                if (s["id"] == "jeonse_126_leverage" and not jeonse_confirmed and not prop.is_share_sale)
+                else f"**{_fmt_man(s['max_financing'])}**"
+            )
             lines.append(
-                f"| **{s['name']}** | {s['eligibility_status']} | **{_fmt_man(s['max_financing'])}** | **{_fmt_man(s['required_self_cash'])}** | {s['cash_verdict']} |"
+                f"| **{s['name']}** | {s['eligibility_status']} | {max_fin_str} | **{_fmt_man(s['required_self_cash'])}** | {s['cash_verdict']} |"
             )
 
         lines.append("")
-        lines.append("### 🔍 전략별 실무 실행 체크포인트 (제미나이 상담 검증 항목)")
+        lines.append(
+            "### 🔍 전략별 실무 실행 체크포인트 (복기용 참고 항목)"
+            if is_review_mode
+            else "### 🔍 전략별 실무 실행 체크포인트 (제미나이 상담 검증 항목)"
+        )
         for s in selected_strats:
             clean_note = (s.get("sub_note") or "").strip().rstrip(".")
             clean_cp = (s.get("checkpoint") or "").strip()
@@ -2499,7 +3646,7 @@ def build_ai_discussion_text(
             elif clean_cp:
                 lines.append(f"- **{s['name']}**: 👉 *{clean_cp}*")
 
-    if include_prompt:
+    if effective_include_prompt:
         q_section_no = 7 if selected_strats else 6
         if prop.is_share_auction:
             lines.extend(
@@ -2515,6 +3662,19 @@ def build_ai_discussion_text(
                     "4. **부당이득반환청구(임료 상당액) 및 입찰 포기(패스) 기준**: 점유 중인 타 공유자를 상대로 지분 비율만큼의 월세 상당액(부당이득반환청구) 회수가 현실적으로 가능한지, 그리고 일반 실거주/레버리지 투자자 입장에서 이 물건을 **과감히 패스(입찰 포기)해야 할 명확한 기준**을 제시해 주세요.",
                 ]
             )
+        elif is_review_mode:
+            lines.extend(
+                [
+                    "",
+                    "---",
+                    "",
+                    f"## {q_section_no}. 📚 종료 물건 사후 복기(Review) 핵심 질문",
+                    f"본 물건은 **{expiry_info['closed_reason']}** 상태의 종료(복기) 물건입니다. 신규 입찰이 아닌 사후 복기 관점에서 아래 3가지를 분석해 주세요:",
+                    "1. **실거래·전세 시세 사후 대조**: 위 복기용 가정 시뮬레이션 수치(감정가·추정시세·전세가율 시나리오)와 실제 국토부 매매/전세 실거래가 및 낙찰 결과 사이에 어떤 괴리가 있었는지 짚어 주세요.",
+                    "2. **자금 유동성 및 브릿지 리스크 복기**: 규제지역 LTV·절대캡·스트레스 DSR·명도 전 브릿지 현금 피크 관점에서 당시 자금 조달 병목 요인은 무엇이었는지 평가해 주세요.",
+                    "3. **향후 유사 단지 입찰 시 교훈**: 동일한 연식·세대수·입지 조건의 진행중 경매 물건이 추후 나왔을 때 사전에 반드시 확인할 핵심 체크포인트 3가지를 정리해 주세요.",
+                ]
+            )
         else:
             lines.extend(
                 [
@@ -2523,7 +3683,11 @@ def build_ai_discussion_text(
                     "",
                     f"## {q_section_no}. 생성형 AI(Gemini 등)와 토론하고 싶은 핵심 질문",
                     "위 매물 상세 데이터와 자금 유동성 시뮬레이션을 바탕으로 아래 항목들에 대해 전문가 관점의 의견을 제시해 주세요:",
-                    "1. **시세 및 입찰가 적정성 검증**: 6대 플랫폼 데이터(실거래가, 호가, 공시가 등)에 비추어 볼 때 산출된 추정 시세와 '적정 추천 입찰가'가 합리적인지, 현장 응찰 경쟁률을 고려할 때 얼마를 쓰는 것이 가장 유리할지 분석해 주세요.",
+                    (
+                        "1. **실거래 시세 재확인 및 입찰가 재산정**: 현재 데이터는 실거래 API 미연동 추정치 기반이므로, 실제 국토부 실거래가·네이버 호가 확인 후 어떤 기준으로 입찰가를 재산정해야 할지 조언해 주세요."
+                        if is_estimated_price
+                        else "1. **시세 및 입찰가 적정성 검증**: 6대 플랫폼 데이터(실거래가, 호가, 공시가 등)에 비추어 볼 때 산출된 추정 시세와 '적정 추천 입찰가'가 합리적인지, 현장 응찰 경쟁률을 고려할 때 얼마를 쓰는 것이 가장 유리할지 분석해 주세요."
+                    ),
                     "2. **권리·점유·미납관리비 리스크 체크**: 현재 파악된 점유관계(소유자/임차인)와 말소기준권리, 미납관리비 내역 외에 입찰 전 현장 임장이나 법원 기록에서 추가로 반드시 확인해야 할 숨은 리스크가 있을지 짚어 주세요.",
                 ]
             )
@@ -2531,9 +3695,9 @@ def build_ai_discussion_text(
                 lines.extend(
                     [
                         f"3. **💰 선택 전략({strat_names_str}) 가용성 및 자금 유동성 정밀 검증**:",
-                        f"   - 내가 선택한 전략들(**{strat_names_str}**) 중 이 매물({prop.property_type}, 전용 {prop.exclusive_area_m2}㎡, 예상 낙찰가 {_fmt_man(liquidity['target_bid'])})에서 **실제로 실행 가능한 최적의 수단과 조합**은 무엇인가요?",
+                        f"   - 내가 선택한 전략들(**{strat_names_str}**) 중 이 매물({prop.property_type}, 전용 {prop.exclusive_area_m2}㎡, {'추정 기준가' if is_estimated_price else '예상 낙찰가'} {_fmt_man(liquidity['target_bid'])})에서 **실제로 실행 가능한 최적의 수단과 조합**은 무엇인가요?",
                         "   - 경매 낙찰 특성상 잔금일에 정책대출(신생아 특례 대출, 생애최초 디딤돌/보금자리론 등)을 바로 실행할 수 있는지, 아니면 **1·2금융권 경락잔금대출(중도상환수수료 면제/저율 상품)로 먼저 잔금을 치르고 소유권이전·명도 직후 정책대출이나 전세보증금으로 대환(갈아타기)**하는 브릿지 전략이 필요한지 구체적인 실행 순서를 짜주세요.",
-                        f"   - 입찰보증금({_fmt_man(liquidity['bid_deposit_10pct'])}) 납부 → 잔금 납부 → 취등록세·미납관리비·명도비 지출까지 시기별로 **현금 유동성 병목(Cash Flow 부족)**이 발생하지 않도록 타임라인별 필요 현금을 점검해 주세요.",
+                        f"   - 입찰보증금({_fmt_man(liquidity['required_bid_deposit'])}) 납부 → 잔금 납부 → 취등록세·미납관리비·명도비 지출까지 시기별로 **현금 유동성 병목(Cash Flow 부족)**이 발생하지 않도록 타임라인별 필요 현금을 점검해 주세요.",
                     ]
                 )
             else:
@@ -2552,11 +3716,26 @@ def build_bulk_ai_discussion_text(
     include_prompt: bool = True,
     strategies: Optional[Any] = None,
     available_cash: Optional[int] = None,
+    reference_date: Optional[date] = None,
+    exclude_closed: bool = True,
 ) -> str:
     """
     추출된 여러 경매 매물(예: 매력 매물 전체 목록)을 한 번에 생성형 AI에게 전달하여
     우선순위 비교·자금 유동성 수단 매칭·포트폴리오 선정 토론을 할 수 있도록 구조화된 텍스트를 생성합니다.
+    - exclude_closed=True(기본값)이면 낙찰/취하/기각/변경/정지 및 매각기일 경과 물건을 비교 상담 대상에서 제외합니다.
     """
+    excluded_closed_count = 0
+    if exclude_closed:
+        active_props: List[AuctionProperty] = []
+        for p in props:
+            if check_auction_date_expiry(p, reference_date=reference_date)["is_closed_mode"]:
+                excluded_closed_count += 1
+            else:
+                active_props.append(p)
+        target_props = active_props
+    else:
+        target_props = list(props)
+
     selected_keys = parse_strategy_list(strategies)
     strat_names = [FUNDING_STRATEGY_CATALOG[k]["short_name"] for k in selected_keys]
     strat_names_str = ", ".join(strat_names) if strat_names else "일반 자금조달"
@@ -2565,9 +3744,10 @@ def build_bulk_ai_discussion_text(
     if include_prompt:
         lines.extend(
             [
-                f"# 🤖 AuctionRadar 추출 경매 매물 ({len(props)}건) 종합 비교 · 자금 유동성({strat_names_str}) 및 최우선 입찰 선정 토론 요청",
+                f"# 🤖 AuctionRadar 추출 경매 매물 ({len(target_props)}건) 종합 비교 · 자금 유동성({strat_names_str}) 및 최우선 입찰 선정 토론 요청",
                 "",
-                f"아래는 AuctionRadar에서 추출된 경매 매물 총 **{len(props)}건**의 상세 분석 및 자금 유동성 시뮬레이션 데이터입니다.",
+                f"아래는 AuctionRadar에서 추출된 경매 매물 총 **{len(target_props)}건**의 상세 분석 및 자금 유동성 시뮬레이션 데이터입니다."
+                + (f" *(기일경과·종료 물건 {excluded_closed_count}건 자동 제외)*" if excluded_closed_count > 0 else ""),
                 f"부동산 경매 및 금융·투자 전략 전문가로서 각 매물의 **권리 안전성, 시세 대비 안전마진, 입지/재개발 호재, 그리고 선택한 자금 조달 전략({strat_names_str}) 적용 가능성 및 필요 현금 유동성**을 비교 분석하고, 나에게 가장 추천하는 **TOP 1~3순위 물건과 자금 조달·입찰 전략**을 제안해 주세요.",
                 "",
                 "---",
@@ -2577,38 +3757,52 @@ def build_bulk_ai_discussion_text(
 
     lines.append("## 📊 추출 매물 핵심 요약 비교표 (자금 유동성 전략 포함)")
     lines.append(
-        "| 순번 | 사건번호 | 물건종류/면적 | 소재지 | 추천적정입찰가 | 추정시세 | 예상순마진 | 입찰보증금(10%) | 신생아특례 | 생애최초(80%) | 126%무피 |"
+        "| 순번 | 사건번호 | 물건종류/면적 | 소재지 | 시세검증 | 기준 입찰가 | 기준 시세 | 예상순마진 | 입찰보증금(10%) | 신생아특례 | 생애최초 | 126%무피 |"
     )
     lines.append(
-        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
     )
-    for idx, p in enumerate(props, 1):
+    for idx, p in enumerate(target_props, 1):
         rec = p.recommendation
-        opt_bid = _fmt_man(rec.optimal_bid) if rec else "-"
-        mkt_val = _fmt_man(rec.estimated_market_value) if rec else "-"
-        net_prof = f"+{_fmt_man(rec.expected_net_profit)}" if rec else "-"
+        est_info_row = detect_estimated_price_sources(p)
+        est_mark = "(추정)" if est_info_row["is_estimated_price"] else ""
+        price_status_cell = MARKET_VERIFICATION_WARNING if est_info_row["is_estimated_price"] else "✅검증"
+        opt_bid = f"{_fmt_man(rec.optimal_bid)}{est_mark}" if rec else "-"
+        mkt_val = f"{_fmt_man(rec.estimated_market_value)}{est_mark}" if rec else "-"
+        net_prof = f"+{_fmt_man(rec.expected_net_profit)}{est_mark}" if rec else "-"
         bid_dep = _fmt_man(int(round(p.min_bid_price * 0.10, -4)))
         is_officetel = "오피스텔" in p.property_type
         target_val = rec.optimal_bid if rec else p.min_bid_price
+        p_ssot_area = get_ssot_exclusive_area_m2(p)
         if p.is_share_auction:
             newborn_str = "🚫지분불가"
             first_str = "🚫지분불가"
             zero_str = "🚫지분불가"
-            type_label = f"🚨지분/{p.property_type}({p.exclusive_area_m2}㎡)"
+            type_label = f"🚨지분/{p.property_type}({p_ssot_area}㎡)"
         else:
-            newborn_ok = (not is_officetel) and (p.exclusive_area_m2 <= 85.0) and (target_val <= 900_000_000)
+            newborn_ok = (
+                (not is_officetel)
+                and (p_ssot_area <= 85.0)
+                and (target_val <= 900_000_000)
+                and (p.appraisal_price <= 900_000_000)
+                and ((rec.estimated_market_value if rec else p.appraisal_price) <= 900_000_000)
+            )
             first_ok = not is_officetel
             newborn_str = "✅가능" if newborn_ok else "⚠️제외"
             first_str = "✅가능" if first_ok else "⚠️제한"
-            zero_str = "💎가능" if p.official_price.can_zero_gap_invest else "일부투입"
-            type_label = f"{p.property_type}({p.exclusive_area_m2}㎡)"
+            zero_str = (
+                "미확인"
+                if not is_jeonse_market_confirmed(p)
+                else ("💎가능" if p.official_price.can_zero_gap_invest else "일부투입")
+            )
+            type_label = f"{p.property_type}({p_ssot_area}㎡)"
         lines.append(
-            f"| {idx} | [{p.case_no} (물건번호 {p.item_no})] | {type_label} | {p.address} | **{opt_bid}** | {mkt_val} | **{net_prof}** | {bid_dep} | {newborn_str} | {first_str} | {zero_str} |"
+            f"| {idx} | [{p.case_no} (물건번호 {p.item_no})] | {type_label} | {p.address} | {price_status_cell} | **{opt_bid}** | {mkt_val} | **{net_prof}** | {bid_dep} | {newborn_str} | {first_str} | {zero_str} |"
         )
 
     lines.append("\n---\n")
 
-    for idx, p in enumerate(props, 1):
+    for idx, p in enumerate(target_props, 1):
         lines.append(f"# [매물 {idx}] [{p.case_no} (물건번호 {p.item_no})] — {p.address}")
         lines.append(
             build_ai_discussion_text(
@@ -2616,16 +3810,18 @@ def build_bulk_ai_discussion_text(
                 include_prompt=False,
                 strategies=selected_keys,
                 available_cash=available_cash,
+                reference_date=reference_date,
+                exclude_closed_prompt=exclude_closed,
             )
         )
         lines.append("\n---\n")
 
-    if include_prompt:
+    if include_prompt and target_props:
         lines.extend(
             [
                 "## 💡 생성형 AI(Gemini 등)에게 요청하는 비교 토론 주제",
                 "1. **최우선 입찰 추천 순위 (TOP 3)**: 위 매물들 중 안전마진, 환금성(매도/전세 수요), 입지 호재를 종합했을 때 어떤 순서로 입찰을 검토해야 할까요?",
-                f"2. **자금 유동성 및 대출 전략({strat_names_str}) 매칭**: 내 가용 자금 조건에서 ① 신생아 특례 디딤돌 대출, ② 생애최초 LTV 80% 주담대, ③ 경매 경락잔금대출 후 대환, ④ 전세보증보험(126%) 세팅 중 각 매물별로 가장 유리하고 실현 가능한 자금 조달 수단은 무엇인가요?",
+                f"2. **자금 유동성 및 대출 전략({strat_names_str}) 매칭**: 내 가용 자금 조건에서 ① 신생아 특례 디딤돌 대출, ② 생애최초 주담대, ③ 경매 경락잔금대출 후 대환, ④ 전세보증보험(126%) 세팅 중 각 매물별로 가장 유리하고 실현 가능한 자금 조달 수단은 무엇인가요?",
                 "3. **매물별 핵심 주의사항 및 현금흐름 체크**: 각 매물별로 입찰가 산정 및 잔금 납부 과정에서 가장 주의해야 할 유동성 변수나 현장 임장 체크포인트를 비교해 주세요.",
             ]
         )

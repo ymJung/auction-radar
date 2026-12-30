@@ -21,6 +21,7 @@ from app.database import (
     load_failed_searched_cases,
     load_large_apartment_auctions,
     load_property_by_case_no,
+    load_property_coords_map,
     load_watchlist_pool,
     load_winning_history,
     load_winning_record_by_case_no,
@@ -33,12 +34,17 @@ from app.models import (
     WatchlistPoolItem,
     WinningBidRecord,
 )
-from app.screener import format_watchlist_alert_message
+from app.screener import (
+    HoneyDealRankedItem,
+    format_watchlist_alert_message,
+    select_honey_deals_top10,
+)
 from app.services.collector_trigger import (
     trigger_full_refresh,
     trigger_status_sync,
 )
 from shared.auction_utils import format_case_with_item, normalize_case_no
+from shared.location_intel import resolve_location_intel_map
 
 
 def format_eok_man(amount_won: int) -> str:
@@ -116,6 +122,9 @@ def build_main_menu_keyboard() -> Dict[str, Any]:
                 {"text": "✨ 매력 매물 TOP 목록 (클릭해서 상세)", "callback_data": "menu:attractive"},
             ],
             [
+                {"text": "🏆 꿀매물 TOP 10 (서울·대단지·12억↓)", "callback_data": "menu:honey_top10"},
+            ],
+            [
                 {"text": "🏙 500세대+ 아파트 경매 전용", "callback_data": "menu:large_apt"},
                 {"text": "📉 조회사건 중 유찰 매물", "callback_data": "menu:failed_searched"},
             ],
@@ -138,8 +147,8 @@ def build_persistent_reply_keyboard() -> Dict[str, Any]:
     """채팅창 하단 고정 앱 버튼 (ReplyKeyboardMarkup)"""
     return {
         "keyboard": [
-            [{"text": "📑 간편 요약표"}, {"text": "🏙 500세대+ 아파트"}, {"text": "✨ 매력 매물 목록"}],
-            [{"text": "🔥 재개발 매물"}, {"text": "💎 보증보험 126% 매물"}, {"text": "📊 낙찰가율 추적 DB"}],
+            [{"text": "🏆 꿀매물 TOP 10"}, {"text": "🏙 500세대+ 아파트"}, {"text": "✨ 매력 매물 목록"}],
+            [{"text": "📑 간편 요약표"}, {"text": "🔥 재개발 매물"}, {"text": "💎 보증보험 126% 매물"}],
             [{"text": "🔎 사건번호 조회 안내"}, {"text": "📉 유찰 조회매물"}, {"text": "🏠 메인 메뉴"}],
         ],
         "resize_keyboard": True,
@@ -397,8 +406,22 @@ def build_property_detail_view(
     if not prop or not prop.recommendation:
         return "해당 매물을 찾을 수 없습니다.", build_main_menu_keyboard()
 
+    from app.analyzer import (
+        check_auction_date_expiry,
+        detect_estimated_price_sources,
+        is_jeonse_market_confirmed,
+        resolve_failed_count_info,
+    )
+
     case_no = prop.case_no
     rec = prop.recommendation
+    failed_info = resolve_failed_count_info(prop)
+    est_info = detect_estimated_price_sources(prop)
+    expiry_info = check_auction_date_expiry(prop)
+    jeonse_confirmed = is_jeonse_market_confirmed(prop)
+    is_review_mode = bool(expiry_info["is_closed_mode"])
+    is_est = bool(est_info["is_estimated_price"])
+    est_lbl = " (추정)" if is_est else ""
 
     if tab == "summary":
         status_badge = (
@@ -428,12 +451,25 @@ def build_property_detail_view(
             else []
         )
 
+        est_warning_lines = (
+            [f"⚠️ <b>{html.escape(est_info['banner'])}</b>"]
+            if is_est
+            else []
+        )
+        review_warning_lines = (
+            [f"📚 <b>[종료(복기) 모드]</b> {html.escape(expiry_info['closed_reason'])} — 아래는 복기용 가정 시뮬레이션입니다."]
+            if is_review_mode
+            else []
+        )
+
         text = "\n".join(
             [
-                f"🏛 <b>[{prop.case_no} (물건번호 {prop.item_no})] {prop.property_type} 권리관계 · 매력도 · 적정경매가 분석</b>",
+                f"🏛 <b>[{prop.case_no} (물건번호 {prop.item_no})] {prop.property_type} {'사후 복기 · 가정 시뮬레이션' if is_review_mode else '권리관계 · 매력도 · 적정경매가 분석'}</b>",
+                *review_warning_lines,
+                *est_warning_lines,
                 f"📊 <b>매력도 진단</b>: <b>{prop.attractiveness_score}점 / 100점</b> — <b>{grade_str}</b> ({status_badge})",
                 f"📍 <b>소재지</b>: {prop.address} (전용 {prop.exclusive_area_m2}㎡ / 대지권 {prop.land_share_m2}㎡)",
-                f"⚖️ <b>관할/기일</b>: {prop.court_name} (법원코드 {prop.court_code}) | 매각기일 {prop.auction_date} ({prop.failed_count}회 유찰)",
+                f"⚖️ <b>관할/기일</b>: {prop.court_name} (법원코드 {prop.court_code}) | 매각기일 {prop.auction_date} ({failed_info['display_label']})",
                 f"💰 <b>감정가</b>: {format_eok_man(prop.appraisal_price)} | <b>최저매각가</b>: {format_eok_man(prop.min_bid_price)}",
                 *share_warning_lines,
                 "",
@@ -444,15 +480,20 @@ def build_property_detail_view(
                 f" • <b>미납 관리비</b>: 총 {format_eok_man(prop.unpaid_mgmt_fee)} ({prop.unpaid_mgmt_months}개월분, 공용분 인수추산 <b>-{format_eok_man(rec.assumed_unpaid_mgmt_fee)}</b> 선제 차감)",
                 "",
                 "🏢 <b>[2. 6대 사이트 교차 시세 & 단지 가치]</b>",
-                f" • <b>추정 기준시세</b>: <b>{format_eok_man(rec.estimated_market_value)}</b> (실거래 {format_eok_man(prop.molit.similar_area_avg_price)} · 디스코 {format_eok_man(prop.disco.nearby_sold_price_avg)} · 호가 {format_eok_man(prop.naver_land.asking_sale_min)})",
+                f" • <b>추정 기준시세{est_lbl}</b>: <b>{format_eok_man(rec.estimated_market_value)}</b> (실거래 {format_eok_man(prop.molit.similar_area_avg_price)} · 디스코 {format_eok_man(prop.disco.nearby_sold_price_avg)} · 호가 {format_eok_man(prop.naver_land.asking_sale_min) if prop.naver_land.asking_sale_min > 0 else '미확인'})",
                 f" • <b>건물연식/정비구역</b>: {prop.bdsplanet.built_year}년식({prop.bdsplanet.building_age_years}년차) | {prop.asil.redev_zone_name}",
-                f" • <b>전세보증보험(126%) 한도</b>: {format_eok_man(prop.official_price.jeonse_insurance_limit)} (공시가 {format_eok_man(prop.official_price.official_price)})",
+                f" • <b>전세보증보험(126%) 한도</b>: {format_eok_man(prop.official_price.jeonse_insurance_limit)} (공시가 {format_eok_man(prop.official_price.official_price)})"
+                + ("" if jeonse_confirmed else " | 전세 시세 미확인(수동 조회 필요)"),
                 "",
-                "🎯 <b>[3. 추천 적정 경매가 & 예상 안전마진]</b>",
-                f" • 보수적 입찰가 (확률 {rec.conservative_win_prob:.0f}%): {format_eok_man(rec.conservative_bid)}",
-                f" ⭐ <b>적정 추천 경매가 (확률 {rec.optimal_win_prob:.0f}%): {format_eok_man(rec.optimal_bid)}</b> (감정가 대비 {rec.optimal_ratio_to_appraisal}% / 시세 대비 {rec.optimal_ratio_to_market}%)",
-                f" • 공격형 입찰가 (확률 {rec.aggressive_win_prob:.0f}%): {format_eok_man(rec.aggressive_bid)}",
-                f" 📈 <b>적정가 낙찰 시 순안전마진(실익)</b>: <b>+{format_eok_man(rec.expected_net_profit)}</b> (관리비·명도·취득세 차감 후)",
+                (
+                    "📚 <b>[3. 복기용 가정 시뮬레이션 기준가 & 가상 안전마진]</b>"
+                    if is_review_mode
+                    else f"🎯 <b>[3. {'참고용 추정' if is_est else '추천 적정'} 경매가 & 예상 안전마진]</b>"
+                ),
+                f" • 보수적 {'가정가' if is_review_mode else '입찰가'}{est_lbl} (확률 {rec.conservative_win_prob:.0f}%): {format_eok_man(rec.conservative_bid)}",
+                f" ⭐ <b>{'복기용 가정 기준가' if is_review_mode else ('참고 기준가(추정)' if is_est else '적정 추천 경매가')} (확률 {rec.optimal_win_prob:.0f}%): {format_eok_man(rec.optimal_bid)}</b> (감정가 대비 {rec.optimal_ratio_to_appraisal}% / 시세 대비 {rec.optimal_ratio_to_market}%)",
+                f" • 공격형 {'가정가' if is_review_mode else '입찰가'}{est_lbl} (확률 {rec.aggressive_win_prob:.0f}%): {format_eok_man(rec.aggressive_bid)}",
+                f" 📈 <b>{'복기용' if is_review_mode else '적정가 낙찰 시'} 순안전마진(실익){est_lbl}</b>: <b>+{format_eok_man(rec.expected_net_profit)}</b> (관리비·명도·취득세 차감 후)",
                 "",
                 "👇 <b>아래 버튼으로 6대 사이트 상세 데이터, 권리분석 근거, 입찰가 시뮬레이션을 확인하세요!</b>",
             ]
@@ -490,8 +531,16 @@ def build_property_detail_view(
                 f" • 무피/레버리지: <b>{'💎 추천입찰가가 보증보험 한도 이내 (무피/초소액 세팅 가능!)' if prop.official_price.can_zero_gap_invest else '한도 초과분 자기자본 필요'}</b>",
                 "",
                 f"<b>⑥ 네이버부동산 (현재 시장 호가)</b>",
-                f" • 매매 최저호가: <b>{format_eok_man(prop.naver_land.asking_sale_min)}</b> (평균 {format_eok_man(prop.naver_land.asking_sale_avg)})",
-                f" • 전세 평균호가: <b>{format_eok_man(prop.naver_land.asking_jeonse_avg)}</b> (현재 매물 {prop.naver_land.active_listing_count}건)",
+                (
+                    f" • 매매 최저호가: <b>{format_eok_man(prop.naver_land.asking_sale_min)}</b> (평균 {format_eok_man(prop.naver_land.asking_sale_avg)})"
+                    if prop.naver_land.asking_sale_min > 0
+                    else " • 매매 최저호가: <b>미확인(수동 조회 필요)</b>"
+                ),
+                (
+                    f" • 전세 평균호가: <b>{format_eok_man(prop.naver_land.asking_jeonse_avg)}</b> (현재 매물 {prop.naver_land.active_listing_count}건)"
+                    if jeonse_confirmed
+                    else " • 전세 평균호가: <b>전세 시세 미확인(수동 조회 필요)</b> (표본 0건 또는 API 미연동)"
+                ),
             ]
         )
     elif tab == "aitext":
@@ -638,8 +687,22 @@ def build_simulation_view(case_no: str, mode_or_amount: str) -> tuple[str, Dict[
         if not prop or not prop.recommendation:
             return "매물 정보를 찾을 수 없습니다.", build_main_menu_keyboard()
 
+    from app.analyzer import (
+        check_auction_date_expiry,
+        detect_estimated_price_sources,
+        is_jeonse_market_confirmed,
+        resolve_failed_count_info,
+    )
+
     case_no = prop.case_no
     rec = prop.recommendation
+    failed_info = resolve_failed_count_info(prop)
+    est_info = detect_estimated_price_sources(prop)
+    expiry_info = check_auction_date_expiry(prop)
+    jeonse_confirmed = is_jeonse_market_confirmed(prop)
+    is_review_mode = bool(expiry_info["is_closed_mode"])
+    is_est = bool(est_info["is_estimated_price"])
+    est_lbl = " (추정)" if is_est else ""
     if mode_or_amount == "cons":
         bid_amount = rec.conservative_bid
         label = "보수적(고마진형) 입찰가"
@@ -1219,6 +1282,276 @@ async def send_large_apartment_auction_alert(
     }
 
 
+def _fmt_short_eok(amount_won: int) -> str:
+    """간결한 억 단위 표기 (예: 10억, 6.33억, 4.04억)"""
+    if amount_won >= 100_000_000:
+        val = amount_won / 100_000_000
+        if abs(val - round(val)) < 0.005:
+            return f"{int(round(val))}억"
+        return f"{val:.2f}".rstrip("0").rstrip(".") + "억"
+    return f"{amount_won // 10_000:,}만"
+
+
+def _extract_short_gu_dong(address: str) -> str:
+    m = re.search(r"([가-힣]+구)\s+([가-힣0-9]+(?:동\d*가?|가|로))", address or "")
+    if m:
+        return f"{m.group(1)} {m.group(2)}"
+    return re.sub(r"^서울특별시\s+", "", (address or "").strip())[:16]
+
+
+def format_honey_deals_top10_message(
+    ranked_items: List[HoneyDealRankedItem],
+    *,
+    max_min_bid_price: Optional[int] = None,
+    min_exclusive_area_m2: Optional[float] = None,
+    preferred_city: Optional[str] = None,
+) -> str:
+    """정기리포트 마지막에 단일 메시지로 발송하는 담백한 꿀매물 TOP 10 HTML 요약"""
+    cap_price = int(
+        max_min_bid_price
+        if max_min_bid_price is not None
+        else settings.HONEY_TOP10_MAX_MIN_BID
+    )
+    min_area = float(
+        min_exclusive_area_m2
+        if min_exclusive_area_m2 is not None
+        else settings.HONEY_TOP10_MIN_AREA_M2
+    )
+    city_kw = (
+        preferred_city
+        if preferred_city is not None
+        else settings.HONEY_TOP10_PREFERRED_CITY
+    ).strip()
+    region_label = f"{city_kw} " if city_kw else "수도권 "
+    cap_label = _fmt_short_eok(cap_price) if cap_price > 0 else "제한없음"
+
+    if not ranked_items:
+        return (
+            f"🏆 <b>[꿀매물 TOP {settings.HONEY_TOP10_LIMIT} — {region_label}대단지 · {cap_label} 이하]</b>\n"
+            f"현재 조건(아파트 · 전용 {min_area:.0f}㎡↑ · 최저가 {cap_label} 이하 · 권리하자/지분매각 제외)을 "
+            f"충족하는 진행 중 매물이 없습니다."
+        )
+
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    lines = [
+        f"🏆 <b>[정기리포트 · 꿀매물 TOP {len(ranked_items)}]</b>",
+        f"<i>{region_label}아파트 · 대단지·역세권·학군 · {cap_label}↓ · 20평대↑ (지분·하자 제외)</i>",
+        "━━━━━━━━━━━━━━━━━━",
+    ]
+
+    for item in ranked_items:
+        p = item.prop
+        medal = medals.get(item.rank, f"{item.rank}.")
+        case_short = p.case_no if int(p.item_no or 1) == 1 else f"{p.case_no}({p.item_no})"
+        gu_dong = _extract_short_gu_dong(p.address or "")
+        hh_str = f"<b>{item.households:,}세대</b>" if item.households > 0 else "세대미확인"
+        dt_short = (p.auction_date or "")[5:] if len(p.auction_date or "") >= 10 else (p.auction_date or "")
+
+        if p.failed_count >= 1:
+            price_str = f"{_fmt_short_eok(p.appraisal_price)}→<b>{_fmt_short_eok(p.min_bid_price)}</b> (유찰{p.failed_count}·{item.min_bid_ratio_pct}%)"
+        else:
+            price_str = f"<b>{_fmt_short_eok(p.min_bid_price)}</b> (신건)"
+
+        entry_lines = [
+            f"\n{medal} <b>{item.rank}. {html.escape(item.complex_name)}</b> <code>{html.escape(case_short)}</code> · <b>{item.honey_score}점</b>",
+            f"  {html.escape(gu_dong)} · {hh_str} · {item.pyeong}평({int(round(p.exclusive_area_m2))}㎡) · 📅{dt_short}",
+            f"  💰 {price_str}",
+        ]
+
+        if item.location_intel is not None:
+            loc = item.location_intel
+            loc_parts: List[str] = []
+            if loc.station_name and loc.station_dist_m is not None:
+                ln_s = "·".join(loc.station_lines[:2])
+                dbl = "·더블" if loc.is_multi_line_station else ""
+                ln_part = f"({ln_s}{dbl})" if ln_s else ""
+                loc_parts.append(f"🚇 {html.escape(loc.station_name)} {loc.station_dist_m}m{html.escape(ln_part)}")
+
+            sch_parts: List[str] = []
+            if loc.school_tier in ("S", "A", "B"):
+                sch_parts.append(f"{loc.school_tier}학군")
+            if loc.nearest_elem_name and loc.nearest_elem_dist_m is not None:
+                se = loc.nearest_elem_name.replace("서울", "").replace("초등학교", "초")
+                if loc.is_chopuma:
+                    sch_parts.append(f"초품아({se} {loc.nearest_elem_dist_m}m)")
+                elif loc.nearest_elem_dist_m <= 550:
+                    sch_parts.append(f"{se} {loc.nearest_elem_dist_m}m")
+            if loc.academy_800m_count >= 15:
+                sch_parts.append(f"학원{loc.academy_800m_count}")
+            if sch_parts:
+                loc_parts.append("🏫 " + html.escape("·".join(sch_parts)))
+
+            if loc_parts:
+                entry_lines.append("  " + " | ".join(loc_parts))
+
+        if item.caution_note:
+            entry_lines.append(f"  ⚠️ {html.escape(item.caution_note)}")
+        lines.append("\n".join(entry_lines))
+
+    lines.append("\n💡 <i>버튼 클릭 시 6대 사이트 시세·권리 정밀분석 (입찰 전 명세서 확인 필수)</i>")
+    return "\n".join(lines)
+
+
+def build_honey_deals_top10_view(
+    *,
+    all_props: Optional[List[AuctionProperty]] = None,
+    limit: Optional[int] = None,
+    max_min_bid_price: Optional[int] = None,
+    min_exclusive_area_m2: Optional[float] = None,
+    preferred_city: Optional[str] = None,
+    enable_kakao: bool = True,
+) -> tuple[str, Dict[str, Any], List[HoneyDealRankedItem]]:
+    """꿀매물 TOP 10 텔레그램 메시지, 인라인 버튼, 선정 결과 리스트를 반환합니다."""
+    if all_props is None:
+        ensure_seeded()
+        all_props = load_all_properties(attractive_only=False)
+
+    cap_price = int(
+        max_min_bid_price
+        if max_min_bid_price is not None
+        else settings.HONEY_TOP10_MAX_MIN_BID
+    )
+    min_area = float(
+        min_exclusive_area_m2
+        if min_exclusive_area_m2 is not None
+        else settings.HONEY_TOP10_MIN_AREA_M2
+    )
+    city_kw = (
+        preferred_city
+        if preferred_city is not None
+        else settings.HONEY_TOP10_PREFERRED_CITY
+    ).strip()
+    today_str = date.today().isoformat()
+
+    # 입지/학군/역세권 조회는 필터 후보군에만 집중 적용 (DB 캐시 우선 + 미캐시 건만 카카오 보강)
+    prefiltered = [
+        p
+        for p in all_props
+        if ("아파트" in (p.property_type or "") or "주상복합" in (p.property_type or ""))
+        and not p.is_share_auction
+        and not p.is_share_sale
+        and (p.auction_date or "") >= today_str
+        and (not city_kw or (p.address or "").startswith(city_kw))
+        and (cap_price <= 0 or (p.min_bid_price or 0) <= cap_price)
+        and float(p.exclusive_area_m2 or 0.0) >= min_area
+    ]
+    try:
+        coords_map = load_property_coords_map()
+    except Exception:
+        coords_map = {}
+
+    location_intel_map = resolve_location_intel_map(
+        prefiltered,
+        coords_map=coords_map,
+        enable_kakao=enable_kakao,
+        max_live_enrich=60,
+    )
+
+    ranked = select_honey_deals_top10(
+        all_props,
+        limit=limit,
+        max_min_bid_price=max_min_bid_price,
+        min_exclusive_area_m2=min_exclusive_area_m2,
+        preferred_city=preferred_city,
+        location_intel_map=location_intel_map,
+    )
+    text = format_honey_deals_top10_message(
+        ranked,
+        max_min_bid_price=max_min_bid_price,
+        min_exclusive_area_m2=min_exclusive_area_m2,
+        preferred_city=preferred_city,
+    )
+
+    inline_rows: List[List[Dict[str, str]]] = []
+    for item in ranked[:10]:
+        p = item.prop
+        hh_tag = f" {item.households:,}세대" if item.households > 0 else ""
+        btn_text = f"🏆 {item.rank}. [{p.case_no}] {item.complex_name[:12]}{hh_tag}"
+        inline_rows.append([{"text": btn_text, "callback_data": f"prop:{p.case_no}"}])
+
+    inline_rows.append(
+        [
+            {"text": "🏙 500세대+ 전체", "callback_data": "menu:large_apt"},
+            {"text": "🏠 메인 메뉴", "callback_data": "menu:home"},
+        ]
+    )
+    return text, {"inline_keyboard": inline_rows}, ranked
+
+
+async def send_honey_deals_top10_alert(
+    *,
+    all_props: Optional[List[AuctionProperty]] = None,
+    limit: Optional[int] = None,
+    max_min_bid_price: Optional[int] = None,
+    min_exclusive_area_m2: Optional[float] = None,
+    preferred_city: Optional[str] = None,
+) -> Dict[str, Any]:
+    """꿀매물 TOP 10 요약을 텔레그램(TELEGRAM_BOT_2)으로 발송합니다."""
+    alert_text, kb, ranked = build_honey_deals_top10_view(
+        all_props=all_props,
+        limit=limit,
+        max_min_bid_price=max_min_bid_price,
+        min_exclusive_area_m2=min_exclusive_area_m2,
+        preferred_city=preferred_city,
+    )
+
+    chat_id, active_token = get_bot2_credentials()
+    if not chat_id or not active_token:
+        return {
+            "ok": False,
+            "matched_count": len(ranked),
+            "cases": [item.prop.case_no for item in ranked],
+            "formatted_text": alert_text,
+            "error": "~/.env 파일에 TELEGRAM_USER_ID 또는 TELEGRAM_BOT_2 토큰이 없습니다.",
+        }
+
+    chunks = split_text_into_chunks(alert_text, max_chunk_size=3950)
+    sent_msg_ids: List[int] = []
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        me_resp = await client.get(f"https://api.telegram.org/bot{active_token}/getMe")
+        used_bot_username = (
+            me_resp.json().get("result", {}).get("username", "TELEGRAM_BOT_2")
+            if me_resp.status_code == 200
+            else "TELEGRAM_BOT_2"
+        )
+        for idx, chunk in enumerate(chunks):
+            payload: Dict[str, Any] = {
+                "chat_id": chat_id,
+                "text": chunk,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            }
+            if idx == len(chunks) - 1:
+                payload["reply_markup"] = kb
+            r = await client.post(
+                f"https://api.telegram.org/bot{active_token}/sendMessage",
+                json=payload,
+            )
+            data = r.json()
+            if not data.get("ok"):
+                return {
+                    "ok": False,
+                    "matched_count": len(ranked),
+                    "cases": [item.prop.case_no for item in ranked],
+                    "formatted_text": alert_text,
+                    "error": data.get("description", "꿀매물 TOP 10 발송 실패"),
+                }
+            sent_msg_ids.append(data["result"]["message_id"])
+
+    masked_chat_id = f"{chat_id[:3]}****" if len(chat_id) > 3 else "****"
+    return {
+        "ok": True,
+        "skipped": False,
+        "matched_count": len(ranked),
+        "cases": [item.prop.case_no for item in ranked],
+        "bot_username": used_bot_username,
+        "chat_id": masked_chat_id,
+        "message_id": sent_msg_ids[-1] if sent_msg_ids else None,
+        "message_ids": sent_msg_ids,
+        "formatted_text": alert_text,
+    }
+
+
 async def send_telegram_case_analysis(case_no: str) -> Dict[str, Any]:
     """특정 사건번호(예: 2025타경 2768) 분석 브리핑을 사용자의 텔레그램으로 즉시 발송합니다."""
     chat_id, active_token = get_bot2_credentials()
@@ -1387,6 +1720,7 @@ async def send_telegram_report(
     attractive_props: List[AuctionProperty],
     history: List[WinningBidRecord],
     dashboard_url: Optional[str] = None,
+    include_honey_top10: bool = True,
 ) -> Dict[str, Any]:
     """~/.env의 TELEGRAM_BOT_2 와 TELEGRAM_USER_ID를 사용하여 앱 버튼(Inline + Reply Keyboard)이 포함된 대화형 리포트 발송"""
     if dashboard_url is None:
@@ -1498,6 +1832,27 @@ async def send_telegram_report(
         if d3.get("ok"):
             sent_message_ids.append(d3["result"]["message_id"])
 
+        # 5) 리포트 마지막: 서울·대단지·12억 이하 꿀매물 TOP 10 (주간 배치는 최하단 별도 발송)
+        if include_honey_top10:
+            honey_text, honey_kb, _ = build_honey_deals_top10_view()
+            honey_chunks = split_text_into_chunks(honey_text, max_chunk_size=3950)
+            for idx, chunk in enumerate(honey_chunks):
+                payload: Dict[str, Any] = {
+                    "chat_id": chat_id,
+                    "text": chunk,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                }
+                if idx == len(honey_chunks) - 1:
+                    payload["reply_markup"] = honey_kb
+                r_honey = await client.post(
+                    f"https://api.telegram.org/bot{active_token}/sendMessage",
+                    json=payload,
+                )
+                d_honey = r_honey.json()
+                if d_honey.get("ok"):
+                    sent_message_ids.append(d_honey["result"]["message_id"])
+
     masked_chat_id = f"{chat_id[:3]}****" if len(chat_id) > 3 else "****"
     return {
         "ok": True,
@@ -1607,6 +1962,7 @@ class TelegramBotPoller:
                 json={
                     "commands": [
                         {"command": "start", "description": "🏠 메인 메뉴 및 앱 버튼 열기"},
+                        {"command": "top10", "description": "🏆 꿀매물 TOP 10 (서울·대단지·12억 이하)"},
                         {"command": "apt500", "description": "🏙 500세대 이상 대단지 아파트 경매 전용 조회"},
                         {"command": "summary", "description": "📑 간편 요약표 한눈에 보기 (평수·보수적추천가·낙찰가)"},
                         {"command": "case", "description": "🔎 사건번호로 권리관계·매력도·적정경매가 분석 (예: /case 2025타경 2768)"},
@@ -1751,6 +2107,9 @@ class TelegramBotPoller:
                 return build_failed_searched_cases_view(only_newly_failed=False)
             if mode == "newly_failed_searched":
                 return build_failed_searched_cases_view(only_newly_failed=True)
+            if mode == "honey_top10":
+                text, kb, _ = build_honey_deals_top10_view()
+                return text, kb
             if mode == "large_apt":
                 return build_large_apartment_alert_view(
                     min_households=settings.LARGE_APT_MIN_HOUSEHOLDS
@@ -1826,6 +2185,9 @@ class TelegramBotPoller:
             return build_search_history_view(sync_first=False)
         if cleaned in ("/failed", "/유찰", "/유찰매물", "📉 유찰 조회매물", "유찰매물"):
             return build_failed_searched_cases_view(only_newly_failed=False)
+        if cleaned in ("/top10", "/꿀매물", "/꿀매물top10", "🏆 꿀매물 TOP 10", "꿀매물 TOP 10", "꿀매물"):
+            text, kb, _ = build_honey_deals_top10_view()
+            return text, kb
         if cleaned in ("/apt500", "/대단지", "/500세대", "🏙 500세대+ 아파트", "500세대+ 아파트"):
             return build_large_apartment_alert_view(
                 min_households=settings.LARGE_APT_MIN_HOUSEHOLDS

@@ -1,15 +1,18 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.analyzer import (
+    check_auction_date_expiry,
     enrich_winning_history_with_simulations,
     evaluate_and_recommend,
     validate_property_sanity,
 )
 from shared.auction_utils import (
+    assert_auction_merge_integrity,
     clean_scraped_address,
     infer_last_failed_date,
     normalize_case_no,
+    normalize_court_code,
     parse_case_no_and_item_no,
     resolve_court_code,
     resolve_lawd_cd,
@@ -93,7 +96,10 @@ def save_pipeline_results(
         conn.commit()
 
 
-def load_all_properties(attractive_only: bool = False) -> List[AuctionProperty]:
+def load_all_properties(
+    attractive_only: bool = False,
+    reference_date: Optional[date] = None,
+) -> List[AuctionProperty]:
     init_db()
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -114,6 +120,7 @@ def load_all_properties(attractive_only: bool = False) -> List[AuctionProperty]:
             if not p.is_share_sale
             and not p.is_share_auction
             and p.filter_status != "EXCLUDED_SHARE_SALE"
+            and not check_auction_date_expiry(p, reference_date=reference_date)["is_closed_mode"]
         ]
     return props
 
@@ -233,12 +240,21 @@ def get_or_analyze_property_by_case_no(
     norm_case, explicit_item_no = parse_case_no_and_item_no(raw_case_input)
     if overrides.get("item_no") is not None:
         explicit_item_no = int(overrides["item_no"])
+    req_court_code = normalize_court_code(
+        str(overrides.get("court_code") or ""),
+        str(overrides.get("court_name") or ""),
+    ) or None
 
     has_non_item_overrides = bool(
-        any(k != "item_no" and v is not None and v != "" for k, v in overrides.items())
+        any(
+            k not in ("item_no", "court_code", "court_name") and v is not None and v != ""
+            for k, v in overrides.items()
+        )
     )
 
-    existing = load_property_by_case_no(norm_case, item_no=explicit_item_no)
+    existing = load_property_by_case_no(
+        norm_case, item_no=explicit_item_no, court_code=req_court_code
+    )
     if (
         not force_reanalyze
         and not has_non_item_overrides
@@ -270,7 +286,9 @@ def get_or_analyze_property_by_case_no(
         if not health["worker_alive"]:
             job = execute_job_inline_if_worker_offline(job)
 
-    loaded = load_property_by_case_no(norm_case, item_no=explicit_item_no)
+    loaded = load_property_by_case_no(
+        norm_case, item_no=explicit_item_no, court_code=req_court_code
+    )
     if loaded:
         return loaded
     if existing:

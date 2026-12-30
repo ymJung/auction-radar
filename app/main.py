@@ -85,9 +85,11 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from app.telegram_notifier import (
     bot_poller,
+    build_honey_deals_top10_view,
     format_eok_man,
     format_failed_searched_cases_message,
     format_large_apartment_alert_message,
+    send_honey_deals_top10_alert,
     send_large_apartment_auction_alert,
     send_telegram_case_analysis,
     send_telegram_report,
@@ -670,6 +672,10 @@ async def get_property_ai_discussion_text(
         default=None,
         description="차주 연소득(원 단위, 입력 시 스트레스 DSR +3.0%p 한도 자동 적용)",
     ),
+    exclude_closed_prompt: bool = Query(
+        default=False,
+        description="True이면 기일경과/낙찰 등 종료(복기) 물건에 대한 신규 상담 프롬프트 생성을 제외",
+    ),
 ) -> Dict[str, Any]:
     """
     특정 경매 매물(사건번호)의 상세 내용과 선택한 자금 유동성/대출 전략 시뮬레이션을
@@ -696,6 +702,7 @@ async def get_property_ai_discussion_text(
         strategies=strategies,
         available_cash=available_cash,
         annual_income=annual_income,
+        exclude_closed_prompt=exclude_closed_prompt,
     )
     return {
         "ok": True,
@@ -707,7 +714,12 @@ async def get_property_ai_discussion_text(
         "property_type": prop.property_type,
         "is_attractive": prop.is_attractive,
         "attractiveness_score": prop.attractiveness_score,
+        "is_estimated_price": liquidity.get("is_estimated_price", False),
+        "output_mode": liquidity.get("output_mode", "ACTIVE"),
+        "is_review_mode": liquidity.get("is_review_mode", False),
+        "jeonse_confirmed": liquidity.get("jeonse_confirmed", True),
         "include_prompt": include_prompt,
+        "exclude_closed_prompt": exclude_closed_prompt,
         "selected_strategies": liquidity["selected_strategy_ids"],
         "available_cash": available_cash,
         "liquidity_analysis": liquidity,
@@ -733,6 +745,10 @@ async def get_bulk_properties_ai_discussion_text(
         default=None,
         description="보유 가용 현금(자기자본, 원 단위)",
     ),
+    exclude_closed: bool = Query(
+        default=True,
+        description="True(기본값)이면 낙찰·취하·기일경과 등 종료 물건을 비교 상담 프롬프트에서 자동 제외",
+    ),
 ) -> Dict[str, Any]:
     """
     추출된 매력 매물 전체(또는 전체 수집 매물)의 상세 내용과 자금 유동성 전략을 한 번에 생성형 AI와
@@ -746,6 +762,7 @@ async def get_bulk_properties_ai_discussion_text(
         include_prompt=include_prompt,
         strategies=selected_ids,
         available_cash=available_cash,
+        exclude_closed=exclude_closed,
     )
     return {
         "ok": True,
@@ -1244,6 +1261,77 @@ async def trigger_telegram_summary_notification(
     result = await send_telegram_summary_table(sub_filter=sub_filter)
     if not result.get("ok"):
         raise HTTPException(status_code=500, detail=result.get("error", "요약표 텔레그램 전송 실패"))
+    return result
+
+
+@app.get("/api/honey-top10")
+async def get_honey_deals_top10(
+    limit: int = Query(default=10, ge=1, le=20),
+    max_min_bid_price: int = Query(default=settings.HONEY_TOP10_MAX_MIN_BID, ge=0),
+    preferred_city: str = Query(default=settings.HONEY_TOP10_PREFERRED_CITY),
+) -> Dict[str, Any]:
+    ensure_seeded()
+    text, _, ranked = build_honey_deals_top10_view(
+        limit=limit,
+        max_min_bid_price=max_min_bid_price,
+        preferred_city=preferred_city,
+    )
+    return {
+        "ok": True,
+        "count": len(ranked),
+        "formatted_text": text,
+        "items": [
+            {
+                "rank": item.rank,
+                "case_no": item.prop.case_no,
+                "item_no": item.prop.item_no,
+                "complex_name": item.complex_name,
+                "address": item.prop.address,
+                "households": item.households,
+                "exclusive_area_m2": item.prop.exclusive_area_m2,
+                "pyeong": item.pyeong,
+                "appraisal_price": item.prop.appraisal_price,
+                "min_bid_price": item.prop.min_bid_price,
+                "min_bid_ratio_pct": item.min_bid_ratio_pct,
+                "failed_count": item.prop.failed_count,
+                "auction_date": item.prop.auction_date,
+                "honey_score": item.honey_score,
+                "transit_score": item.transit_score,
+                "school_score": item.school_score,
+                "transit_summary": item.location_intel.transit_summary if item.location_intel else "",
+                "school_summary": item.location_intel.school_summary if item.location_intel else "",
+                "station_name": item.location_intel.station_name if item.location_intel else "",
+                "station_dist_m": item.location_intel.station_dist_m if item.location_intel else None,
+                "nearest_elem_name": item.location_intel.nearest_elem_name if item.location_intel else "",
+                "nearest_elem_dist_m": item.location_intel.nearest_elem_dist_m if item.location_intel else None,
+                "is_chopuma": item.location_intel.is_chopuma if item.location_intel else False,
+                "school_tier": item.location_intel.school_tier if item.location_intel else "",
+                "academy_800m_count": item.location_intel.academy_800m_count if item.location_intel else 0,
+                "reasons": item.reasons,
+                "caution_note": item.caution_note,
+            }
+            for item in ranked
+        ],
+    }
+
+
+@app.post("/api/telegram/send-honey-top10")
+async def trigger_telegram_honey_top10(
+    limit: int = Query(default=10, ge=1, le=20),
+    max_min_bid_price: int = Query(default=settings.HONEY_TOP10_MAX_MIN_BID, ge=0),
+    preferred_city: str = Query(default=settings.HONEY_TOP10_PREFERRED_CITY),
+) -> Dict[str, Any]:
+    ensure_seeded()
+    result = await send_honey_deals_top10_alert(
+        limit=limit,
+        max_min_bid_price=max_min_bid_price,
+        preferred_city=preferred_city,
+    )
+    if not result.get("ok"):
+        raise HTTPException(
+            status_code=500,
+            detail=result.get("error", "꿀매물 TOP 10 텔레그램 전송 실패"),
+        )
     return result
 
 

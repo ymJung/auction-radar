@@ -23,6 +23,11 @@ from collector.sources.parsers import (
     resolve_court_code,
     resolve_lawd_cd,
 )
+from collector.sources.public_data import (
+    BuildingRegistryClient,
+    KaptClient,
+    MolitRentClient,
+)
 
 
 def build_tracked_winning_history() -> List[WinningBidRecord]:
@@ -758,6 +763,7 @@ def build_property_from_raw_dict(
     raw: dict,
     history: List[WinningBidRecord],
     enable_network_verification: bool = False,
+    enable_public_data_apis: Optional[bool] = None,
 ) -> AuctionProperty:
     """
     원시 매물 딕셔너리 데이터를 파싱하고, 수집 후 네이버부동산/실거래 단지 정보를 통해
@@ -781,22 +787,69 @@ def build_property_from_raw_dict(
         appraisal_price=int(raw["appraisal_price"]),
         min_bid_price=int(raw["min_bid_price"]),
         bid_deposit=int(raw.get("bid_deposit") or 0),
-        failed_count=int(raw.get("failed_count") or 0),
+        failed_count=int(raw["failed_count"]) if raw.get("failed_count") is not None else None,
+        court_name=court_name,
+        court_code=court_code,
+        address=cleaned_address,
     )
     appraisal_price = val_prices["appraisal_price"]
     min_bid_price = val_prices["min_bid_price"]
     bid_deposit = val_prices["bid_deposit"]
     failed_count = val_prices["failed_count"]
+    failed_count_warning = str(val_prices.get("failed_count_warning") or "")
 
     parsed_court = CourtAuctionParser.parse_occupancy_and_rights(raw["court_doc_html"])
-    disco_data = DiscoScraper.parse_response(raw["disco_payload"])
+    ssot_area = float(raw.get("ssot_exclusive_area_m2") or raw["exclusive_area_m2"])
+    # 수집 후 네이버부동산 및 단지/건축물 정보 기반 물건종류(아파트 vs 오피스텔 등) 재인식 및 보정
+    if raw.get("property_type_locked"):
+        verified_type = raw["property_type"]
+        verification_source = "사용자 직접 지정 또는 대법원 공식 물건종류 적용"
+    else:
+        verified_type, verification_source = NaverLandScraper.verify_property_type(
+            address=cleaned_address,
+            initial_type=raw.get("property_type", ""),
+            complex_name=raw.get("naver_complex", ""),
+            exclusive_area_m2=ssot_area,
+            auction_snippets=raw.get("auction_snippets", ""),
+            enable_network=enable_network_verification,
+        )
+
+    disco_data = DiscoScraper.parse_response(
+        raw["disco_payload"],
+        ssot_area_m2=ssot_area,
+        ssot_property_type=verified_type,
+    )
     molit_data = MolitScraper.parse_openapi_xml(
         xml_text=raw["molit_xml"],
         dong_name=dong_name,
         lawd_cd=lawd_cd,
-        target_area_m2=raw["exclusive_area_m2"],
+        target_area_m2=ssot_area,
         bjdong_cd=bjdong_cd,
+        target_property_type=verified_type,
+        fallback_estimated_price=int(raw.get("fallback_estimated_market_value") or 0),
     )
+
+    # [1순위 공공데이터 ①] 국토부 전월세 실거래가 3종 (순수 전세 monthlyRent==0, SSOT ±5㎡ 검증)
+    use_public_apis = (
+        enable_network_verification if enable_public_data_apis is None else bool(enable_public_data_apis)
+    )
+    rent_xml = raw.get("molit_rent_xml")
+    if rent_xml is None and use_public_apis and lawd_cd and lawd_cd != "11000":
+        rent_xml = MolitRentClient.fetch_rent_xml(lawd_cd=lawd_cd, property_type=verified_type)
+    if rent_xml:
+        jeonse_stats = MolitRentClient.parse_rent_xml(
+            xml_text=str(rent_xml),
+            dong_name=dong_name,
+            target_area_m2=ssot_area,
+            target_property_type=verified_type,
+        )
+        molit_data.jeonse_tx_count = int(jeonse_stats["jeonse_tx_count"])
+        molit_data.jeonse_avg_deposit = int(jeonse_stats["jeonse_avg_deposit"])
+        molit_data.jeonse_min_deposit = int(jeonse_stats["jeonse_min_deposit"])
+        molit_data.jeonse_max_deposit = int(jeonse_stats["jeonse_max_deposit"])
+        molit_data.jeonse_new_contract_avg = int(jeonse_stats["jeonse_new_contract_avg"])
+        molit_data.jeonse_transactions = jeonse_stats["jeonse_transactions"]
+
     asil_data = AsilScraper.parse_zone_html(raw["asil_html"])
     resolved_households = BdsPlanetScraper.verify_household_count(
         address=cleaned_address,
@@ -807,29 +860,94 @@ def build_property_from_raw_dict(
         enable_network=enable_network_verification,
         total_floors=int(raw.get("total_floors") or 0),
     )
+
+    # [1순위 공공데이터 ②] 국토부 건축물대장 표제부 (위반건축물 자동 감지 + 공식 사용승인일/층수/세대수/주차)
+    bld_info = raw.get("building_registry_info")
+    if bld_info is None and raw.get("building_registry_raw"):
+        bld_info = BuildingRegistryClient.parse_title_response(str(raw["building_registry_raw"]))
+    elif bld_info is None and use_public_apis and bjdong_cd and lawd_cd and lawd_cd != "11000":
+        bun, ji, plat_gb = BuildingRegistryClient.parse_jibun_from_address(cleaned_address)
+        if bun:
+            bld_info = BuildingRegistryClient.fetch_title_info(
+                sigungu_cd=lawd_cd,
+                bjdong_cd=bjdong_cd,
+                bun=bun,
+                ji=ji,
+                plat_gb_cd=plat_gb,
+            )
+
+    # [1순위 공공데이터 ③] K-apt 공동주택 관리정보 (아파트/주상복합 세대수·난방·주차·공식 공용관리비)
+    kapt_info = raw.get("kapt_info")
+    if (
+        kapt_info is None
+        and use_public_apis
+        and ("아파트" in verified_type or "주상복합" in verified_type)
+        and bjdong_cd
+        and len(bjdong_cd) == 10
+        and not bjdong_cd.endswith("00000")
+    ):
+        kapt_info = KaptClient.fetch_complex_info(
+            bjdong_cd=bjdong_cd,
+            complex_name=str(raw.get("naver_complex") or ""),
+            address=cleaned_address,
+            exclusive_area_m2=ssot_area,
+        )
+
+    effective_approval_date = str(raw["approval_date"])
+    effective_total_floors = int(raw["total_floors"])
+    effective_households = resolved_households
+    if isinstance(bld_info, dict):
+        if bld_info.get("approval_date") and (not effective_approval_date or effective_approval_date == "2015-01-01"):
+            effective_approval_date = str(bld_info["approval_date"])
+        if int(bld_info.get("total_floors") or 0) > 0 and effective_total_floors <= 0:
+            effective_total_floors = int(bld_info["total_floors"])
+        if int(bld_info.get("household_count") or 0) > 0 and effective_households <= 0:
+            effective_households = int(bld_info["household_count"])
+    if isinstance(kapt_info, dict):
+        if int(kapt_info.get("household_count") or 0) > 0:
+            effective_households = int(kapt_info["household_count"])
+        if kapt_info.get("approval_date") and (not effective_approval_date or effective_approval_date == "2015-01-01"):
+            effective_approval_date = str(kapt_info["approval_date"])
+
     bdsplanet_data = BdsPlanetScraper.compute_building_age(
-        approval_date=raw["approval_date"],
-        total_floors=raw["total_floors"],
-        household_count=resolved_households,
+        approval_date=effective_approval_date,
+        total_floors=effective_total_floors,
+        household_count=effective_households,
     )
+    if isinstance(bld_info, dict):
+        bdsplanet_data.building_registry_verified = bool(bld_info.get("building_registry_verified", True))
+        bdsplanet_data.is_violation_building = bool(bld_info.get("is_violation_building", False))
+        bdsplanet_data.violation_building_note = str(bld_info.get("violation_building_note") or "")
+        if bld_info.get("structure_type"):
+            bdsplanet_data.structure_type = str(bld_info["structure_type"])
+        if int(bld_info.get("total_parking_count") or 0) > 0:
+            bdsplanet_data.total_parking_count = int(bld_info["total_parking_count"])
+    if raw.get("is_violation_building"):
+        bdsplanet_data.is_violation_building = True
+        if not bdsplanet_data.violation_building_note:
+            bdsplanet_data.violation_building_note = str(
+                raw.get("violation_building_note") or "건축물대장 위반건축물 등재 확인"
+            )
+    if isinstance(kapt_info, dict):
+        bdsplanet_data.kapt_code = str(kapt_info.get("kapt_code") or "")
+        bdsplanet_data.kapt_verified = bool(kapt_info.get("kapt_verified", True))
+        if kapt_info.get("heating_type"):
+            bdsplanet_data.heating_type = str(kapt_info["heating_type"])
+        if int(kapt_info.get("total_parking_count") or 0) > 0:
+            bdsplanet_data.total_parking_count = int(kapt_info["total_parking_count"])
+        if float(kapt_info.get("parking_per_household") or 0.0) > 0:
+            bdsplanet_data.parking_per_household = float(kapt_info["parking_per_household"])
+        if int(kapt_info.get("kapt_monthly_common_mgmt_fee") or 0) > 0:
+            bdsplanet_data.kapt_monthly_common_mgmt_fee = int(kapt_info["kapt_monthly_common_mgmt_fee"])
+    if bdsplanet_data.parking_per_household <= 0 and bdsplanet_data.total_parking_count > 0 and bdsplanet_data.household_count > 0:
+        bdsplanet_data.parking_per_household = round(
+            bdsplanet_data.total_parking_count / bdsplanet_data.household_count, 2
+        )
+
     official_price_data = OfficialPriceScraper.calculate_insurance_limit(
         official_price=raw["official_price"],
         reference_bid_price=min_bid_price,
     )
-
-    # 수집 후 네이버부동산 및 단지/건축물 정보 기반 물건종류(아파트 vs 오피스텔 등) 재인식 및 보정
-    if raw.get("property_type_locked"):
-        verified_type = raw["property_type"]
-        verification_source = "사용자 직접 지정 물건종류 적용"
-    else:
-        verified_type, verification_source = NaverLandScraper.verify_property_type(
-            address=cleaned_address,
-            initial_type=raw.get("property_type", ""),
-            complex_name=raw.get("naver_complex", ""),
-            exclusive_area_m2=raw["exclusive_area_m2"],
-            auction_snippets=raw.get("auction_snippets", ""),
-            enable_network=enable_network_verification,
-        )
 
     naver_data = NaverLandScraper.parse_articles_json(
         complex_name=raw["naver_complex"],
@@ -837,7 +955,20 @@ def build_property_from_raw_dict(
         jeonse_prices=raw["naver_jeonses"],
         verified_property_type=verified_type,
         verification_source=verification_source,
+        ssot_area_m2=ssot_area,
+        ssot_property_type=verified_type,
+        matched_area_m2=raw.get("naver_matched_area_m2"),
+        matched_property_type=str(raw.get("naver_matched_property_type") or ""),
     )
+    # 네이버 전세 표본이 비어 있더라도 국토부 순수 전세 실거래 표본이 확인되면 공식 실거래 전세가로 보강
+    if molit_data.jeonse_tx_count > 0 and (
+        naver_data.asking_jeonse_avg <= 0 or naver_data.jeonse_is_verified is False
+    ):
+        verified_jeonse = molit_data.jeonse_new_contract_avg or molit_data.jeonse_avg_deposit
+        if verified_jeonse > 0:
+            naver_data.asking_jeonse_avg = verified_jeonse
+            naver_data.jeonse_listing_count = molit_data.jeonse_tx_count
+            naver_data.jeonse_is_verified = True
     asil_data = AsilScraper.verify_and_sanitize_asil_data(
         asil=asil_data,
         address=cleaned_address,
@@ -900,14 +1031,19 @@ def build_property_from_raw_dict(
         or str(parsed_court.get("share_sale_snippet") or "").strip()
         or str(share_info["snippet"]).strip()
     )
-    if is_share_auction:
-        # 시세 매칭 보호: 지분매각 물건은 전세보증보험(126%) 시뮬레이션 차단
+    if is_share_auction or bdsplanet_data.is_violation_building:
+        # 시세 매칭/리스크 보호: 지분매각 또는 위반건축물 등재 물건은 전세보증보험(126%) 시뮬레이션 차단
         official_price_data.jeonse_insurance_limit = 0
         official_price_data.can_zero_gap_invest = False
-    final_has_rights_defect = bool(parsed_court["has_rights_defect"] or is_share_auction)
+    final_has_rights_defect = bool(
+        parsed_court["has_rights_defect"] or is_share_auction or bdsplanet_data.is_violation_building
+    )
     final_base_right_info = raw["base_right_info"]
     if is_share_auction and "지분" not in final_base_right_info:
         final_base_right_info = f"🚨 지분매각(공유지분 경매) — {share_ratio_note} | {final_base_right_info}"
+    if bdsplanet_data.is_violation_building and "위반건축물" not in final_base_right_info:
+        v_note = bdsplanet_data.violation_building_note or "건축물대장 위반건축물 등재"
+        final_base_right_info = f"🚨 위반건축물 등재 — {v_note} | {final_base_right_info}"
 
     prop = AuctionProperty(
         court_code=court_code,
@@ -916,13 +1052,25 @@ def build_property_from_raw_dict(
         court_name=court_name,
         property_type=verified_type,
         address=cleaned_address,
-        exclusive_area_m2=original_exclusive_area if is_share_auction else raw["exclusive_area_m2"],
+        exclusive_area_m2=original_exclusive_area if is_share_auction else ssot_area,
+        ssot_exclusive_area_m2=original_exclusive_area if is_share_auction else ssot_area,
         original_exclusive_area_m2=original_exclusive_area,
-        land_share_m2=raw["land_share_m2"],
+        land_share_m2=float(raw.get("land_share_m2") or 0.0),
+        area_verification_status=str(
+            raw.get("area_verification_status")
+            or ("AREA_UNVERIFIED" if (original_exclusive_area if is_share_auction else ssot_area) <= 0 else "VERIFIED")
+        ),
+        area_verification_warning=str(raw.get("area_verification_warning") or ""),
+        land_share_unverified=bool(
+            raw.get("land_share_unverified")
+            if raw.get("land_share_unverified") is not None
+            else (float(raw.get("land_share_m2") or 0.0) <= 0.0)
+        ),
         appraisal_price=appraisal_price,
         min_bid_price=min_bid_price,
         bid_deposit=bid_deposit,
         failed_count=failed_count,
+        failed_count_warning=failed_count_warning,
         auction_date=raw["auction_date"],
         status=raw.get("status", "진행중"),
         has_tenant=parsed_court["has_tenant"],
@@ -1544,29 +1692,49 @@ def analyze_case_on_demand(
         if not has_user_overrides:
             return build_property_from_raw_dict(raw_known, history)
 
-    # 1) 기본 파이프라인 시드 목록에 존재하는지 먼저 확인 (사건번호 + 물건번호 기준)
+    # 요청된 관할법원 코드가 있으면 (법원코드, 사건번호, 물건번호) 복합키로 엄격 매칭
+    from shared.auction_utils import (
+        assert_auction_merge_integrity,
+        normalize_court_code,
+    )
+
+    req_court_code = normalize_court_code(
+        str(overrides.get("court_code") or ""),
+        str(overrides.get("court_name") or ""),
+    )
+
+    # 1) 기본 파이프라인 시드 목록에 존재하는지 먼저 확인 ((법원코드,) 사건번호, 물건번호 복합키 기준)
     props, _ = run_scraping_and_analysis_pipeline()
     matched_prop: AuctionProperty | None = None
     for p in props:
         if normalize_case_no(p.case_no) == norm_case:
-            if explicit_item_no is None or p.item_no == explicit_item_no:
-                matched_prop = p
-                break
+            if explicit_item_no is not None and p.item_no != explicit_item_no:
+                continue
+            p_cc = normalize_court_code(p.court_code, p.court_name)
+            if req_court_code and p_cc and p_cc != req_court_code:
+                continue
+            matched_prop = p
+            break
 
-    # 기본 시드 매물이면서 별도 override(item_no 제외)가 없으면 최신 history 기준으로 재평가 후 반환
+    # 기본 시드 매물이면서 별도 override(item_no/court_code/court_name 제외)가 없으면 최신 history 기준으로 재평가 후 반환
     has_non_item_overrides = any(
-        k != "item_no" and v is not None and v != "" for k, v in overrides.items()
+        k not in ("item_no", "court_code", "court_name") and v is not None and v != ""
+        for k, v in overrides.items()
     )
     if matched_prop and not has_non_item_overrides:
         return evaluate_and_recommend(matched_prop, history)
 
-    # 2) 과거 낙찰 히스토리(history)에 있는 사건번호인지 확인
+    # 2) 과거 낙찰 히스토리(history)에 있는 사건번호인지 확인 ((법원코드,) 사건번호, 물건번호 복합키 기준)
     matched_hist: WinningBidRecord | None = None
     for h in history:
         if normalize_case_no(h.case_no) == norm_case:
-            if explicit_item_no is None or h.item_no == explicit_item_no:
-                matched_hist = h
-                break
+            if explicit_item_no is not None and h.item_no != explicit_item_no:
+                continue
+            h_cc = normalize_court_code(h.court_code, h.court_name)
+            if req_court_code and h_cc and h_cc != req_court_code:
+                continue
+            matched_hist = h
+            break
 
     # 3-A) 대법원 법원경매정보 공식 물건상세 API(PGJ15B) 최우선 조회 (더미 폴백/블로그 광고 오염 원천 차단)
     official_detail: Optional[Dict[str, object]] = None
@@ -1581,8 +1749,24 @@ def analyze_case_on_demand(
                 court_code=str(overrides.get("court_code") or ""),
                 court_name=str(overrides.get("court_name") or ""),
                 address=str(overrides.get("address") or ""),
-                search_all_capital_courts=True,
+                search_all_capital_courts=not bool(req_court_code or overrides.get("address")),
             )
+            # 법원코드·법정동코드·주소 복합키 정합성 assertion 검증 (타 법원 동일 사건번호 혼입 차단)
+            if official_detail and (req_court_code or overrides.get("address")):
+                assert_auction_merge_integrity(
+                    base_court_code=req_court_code,
+                    incoming_court_code=str(official_detail.get("court_code") or ""),
+                    base_court_name=str(overrides.get("court_name") or ""),
+                    incoming_court_name=str(official_detail.get("court_name") or ""),
+                    base_address=str(overrides.get("address") or ""),
+                    incoming_address=str(official_detail.get("address") or ""),
+                    incoming_lawd_cd=str(official_detail.get("lawd_cd") or ""),
+                    case_no=norm_case,
+                    item_no=explicit_item_no or 1,
+                    context="analyze_case_on_demand.official_detail",
+                )
+        except AssertionError:
+            raise
         except Exception:
             official_detail = None
 
@@ -1622,8 +1806,9 @@ def analyze_case_on_demand(
         base_court = str(official_detail.get("court_name") or "서울중앙지방법원")
         base_addr = str(official_detail.get("address") or "")
         base_type = str(official_detail.get("property_type") or "아파트")
-        base_area = float(official_detail.get("exclusive_area_m2") or 0.0) or 59.0
-        base_land_share = float(official_detail.get("land_share_m2") or 0.0) or round(base_area * 0.45, 2)
+        # 임의 폴백(59.0㎡, 전용×0.45) 원천 금지: 파싱 실패/누락 시 0.0 유지 후 AREA_UNVERIFIED 마킹
+        base_area = float(official_detail.get("exclusive_area_m2") or 0.0)
+        base_land_share = float(official_detail.get("land_share_m2") or 0.0)
         base_appraisal = int(official_detail.get("appraisal_price") or 0)
         base_min_bid = int(official_detail.get("min_bid_price") or 0)
         base_bid_deposit = int(round(base_min_bid * 0.10, -4)) if base_min_bid > 0 else 0
@@ -1681,7 +1866,7 @@ def analyze_case_on_demand(
         base_addr = f"{matched_hist.region_name} ({matched_hist.case_no} 대상물건)"
         base_type = matched_hist.property_type
         base_area = matched_hist.exclusive_area_m2
-        base_land_share = round(base_area * 0.45, 2)
+        base_land_share = 0.0
         base_appraisal = matched_hist.appraisal_price
         base_min_bid = matched_hist.min_bid_price
         base_bid_deposit = int(round(base_min_bid * 0.1, -4))
@@ -1727,18 +1912,15 @@ def analyze_case_on_demand(
             fallback_area_m2=0.0,
         )
         if base_area <= 0:
-            area_match = re.search(r"(\d{2,3}\.\d{1,2})\s*(?:㎡|m2)", filtered_snippets)
-            base_area = float(area_match.group(1)) if area_match else 59.0
+            area_match = re.search(r"(?<![0-9\.])(\d{1,4}(?:\.\d{1,4})?)\s*(?:㎡|m2|m²)", filtered_snippets)
+            cand_area_val = float(area_match.group(1)) if area_match else 0.0
+            base_area = round(cand_area_val, 2) if 5.0 <= cand_area_val <= 500.0 else 0.0
 
         land_match = re.search(
-            r"대지권(?:면적)?[^\d]{0,10}(\d{1,3}(?:\.\d{1,2})?)\s*(?:㎡|m2)",
+            r"대지권(?:면적)?[^\d]{0,10}(?<![0-9\.])(\d{1,4}(?:\.\d{1,4})?)\s*(?:㎡|m2|m²)",
             filtered_snippets,
         )
-        base_land_share = (
-            float(land_match.group(1))
-            if land_match
-            else round(base_area * 0.45, 2)
-        )
+        base_land_share = round(float(land_match.group(1)), 2) if land_match else 0.0
 
         cleaned_snippets = re.sub(r"아파트[·/,\s]*오피스텔", "", filtered_snippets)
         apt_cnt = cleaned_snippets.count("아파트")
@@ -1886,6 +2068,9 @@ def analyze_case_on_demand(
         min_bid_price=raw_ovr_min_bid,
         bid_deposit=int(overrides.get("bid_deposit") or base_bid_deposit),
         failed_count=ovr_failed,
+        court_name=court_name,
+        court_code=court_code,
+        address=address,
     )
     appraisal_price = validated_final["appraisal_price"]
     min_bid_price = validated_final["min_bid_price"]
@@ -1958,12 +2143,19 @@ def analyze_case_on_demand(
         has_rights_defect = True
         exclusive_area = original_exclusive_area
 
+    from app.analyzer import estimate_fallback_monthly_mgmt_fee
+
     unpaid_mgmt_fee = (
         int(overrides["unpaid_mgmt_fee"])
         if overrides.get("unpaid_mgmt_fee") is not None
         else base_mgmt_fee
     )
-    unpaid_mgmt_months = max(1, unpaid_mgmt_fee // 150_000) if unpaid_mgmt_fee > 0 else 0
+    fallback_monthly_unit, _, _ = estimate_fallback_monthly_mgmt_fee(exclusive_area)
+    unpaid_mgmt_months = (
+        max(1, int(round(unpaid_mgmt_fee / max(fallback_monthly_unit, 1))))
+        if unpaid_mgmt_fee > 0
+        else 0
+    )
 
     if overrides.get("built_year"):
         approval_date = f"{int(overrides['built_year'])}-06-15"
@@ -2095,13 +2287,8 @@ def analyze_case_on_demand(
     has_live_molit = bool(live_molit_xml and dong_name and dong_name in live_molit_xml)
     if has_live_molit:
         molit_xml_to_use = live_molit_xml
-    elif est_market > 0 and passed_sanity:
-        molit_xml_to_use = f"""
-            <response><body><items>
-                <item><법정동>{dong_name}</법정동><아파트>{dong_name} 감정가기준추정(실거래API미연동)</아파트><전용면적>{exclusive_area}</전용면적><층>1</층><거래금액>{est_market // 10000:,}</거래금액><년>2026</년><월>12</월><일>01</일></item>
-            </items></body></response>
-        """
     else:
+        # 감정가 단순 비율 추정 가짜 표본 행을 실거래 XML에 삽입하지 않고 표본 0건(시세 미검증)으로 분리
         molit_xml_to_use = "<response><body><items></items></body></response>"
 
     if official_base_right_raw and not is_share_auction:
@@ -2120,7 +2307,21 @@ def analyze_case_on_demand(
         "auction_snippets": filtered_snippets or combined_snippets,
         "address": address,
         "exclusive_area_m2": exclusive_area,
-        "land_share_m2": base_land_share if not overrides.get("exclusive_area_m2") else round(exclusive_area * (0.62 if prop_type == "다세대(빌라)" else 0.45), 2),
+        "ssot_exclusive_area_m2": exclusive_area,
+        "land_share_m2": (
+            float(overrides["land_share_m2"])
+            if overrides.get("land_share_m2") is not None
+            else (base_land_share if not overrides.get("exclusive_area_m2") else 0.0)
+        ),
+        "area_verification_status": "AREA_UNVERIFIED" if exclusive_area <= 0 else "VERIFIED",
+        "land_share_unverified": (
+            (
+                float(overrides["land_share_m2"])
+                if overrides.get("land_share_m2") is not None
+                else (base_land_share if not overrides.get("exclusive_area_m2") else 0.0)
+            )
+            <= 0.0
+        ),
         "appraisal_price": appraisal_price,
         "min_bid_price": min_bid_price,
         "bid_deposit": bid_deposit,
@@ -2156,6 +2357,7 @@ def analyze_case_on_demand(
             "distance_m": 150,
         },
         "molit_xml": molit_xml_to_use,
+        "fallback_estimated_market_value": est_market if (est_market > 0 and passed_sanity) else 0,
         "dong_name": dong_name,
         "lawd_cd": lawd_cd,
         "bjdong_cd": bjdong_cd,
@@ -2179,25 +2381,29 @@ def analyze_case_on_demand(
         ),
         "naver_sales": (
             [matched_prop.naver_land.asking_sale_min, matched_prop.naver_land.asking_sale_avg]
-            if matched_prop and not overrides.get("appraisal_price")
-            else (
-                [int(round(est_market * 1.03, -5)), int(round(est_market * 1.06, -5))]
-                if (est_market > 0 and passed_sanity)
-                else []
-            )
+            if matched_prop and not overrides.get("appraisal_price") and matched_prop.naver_land.asking_sale_min > 0
+            else []
         ),
         "naver_jeonses": (
             [matched_prop.naver_land.asking_jeonse_avg]
-            if matched_prop and not overrides.get("appraisal_price")
-            else (
-                [int(round(est_market * 0.68, -5)), int(round(est_market * 0.71, -5))]
-                if (est_market > 0 and passed_sanity)
-                else []
+            if (
+                matched_prop
+                and not overrides.get("appraisal_price")
+                and matched_prop.naver_land.asking_jeonse_avg > 0
+                and matched_prop.naver_land.jeonse_is_verified is not False
+                and (
+                    matched_prop.naver_land.jeonse_listing_count is None
+                    or matched_prop.naver_land.jeonse_listing_count > 0
+                )
             )
+            else []
         ),
     }
     built_prop = build_property_from_raw_dict(
-        raw_dynamic, history, enable_network_verification=not user_locked_type
+        raw_dynamic,
+        history,
+        enable_network_verification=not user_locked_type,
+        enable_public_data_apis=not bool(overrides.get("appraisal_price")),
     )
     if matched_hist:
         built_prop.status = "낙찰"

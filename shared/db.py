@@ -270,5 +270,35 @@ def init_db(force: bool = False) -> None:
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
                 """
             )
+
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS property_location_cache (
+                    court_code VARCHAR(16) NOT NULL DEFAULT '000210',
+                    case_no VARCHAR(64) NOT NULL,
+                    item_no INT NOT NULL DEFAULT 1,
+                    lat DOUBLE NULL,
+                    lng DOUBLE NULL,
+                    nearest_elem_name VARCHAR(128) NOT NULL DEFAULT '',
+                    nearest_elem_dist_m INT NULL,
+                    nearest_middle_name VARCHAR(128) NOT NULL DEFAULT '',
+                    nearest_middle_dist_m INT NULL,
+                    schools_800m_count INT NOT NULL DEFAULT 0,
+                    academy_500m_count INT NOT NULL DEFAULT 0,
+                    academy_800m_count INT NOT NULL DEFAULT 0,
+                    school_tier VARCHAR(8) NOT NULL DEFAULT 'C',
+                    school_tier_label VARCHAR(64) NOT NULL DEFAULT '',
+                    station_name VARCHAR(64) NOT NULL DEFAULT '',
+                    station_lines_json TEXT NOT NULL,
+                    station_dist_m INT NULL,
+                    station_walk_min INT NULL,
+                    nearby_station_count INT NOT NULL DEFAULT 0,
+                    source VARCHAR(32) NOT NULL DEFAULT 'offline',
+                    updated_at VARCHAR(32) NOT NULL DEFAULT '',
+                    PRIMARY KEY (court_code, case_no, item_no),
+                    INDEX idx_plc_case_item (case_no, item_no)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+                """
+            )
         conn.commit()
     _INITIALIZED_DB_KEYS.add(db_key)

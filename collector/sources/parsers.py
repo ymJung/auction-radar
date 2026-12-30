@@ -295,29 +295,30 @@ class CourtAuctionParser:
         """
         raw = (text or "").strip()
         if raw:
-            # 1) 명시적 원 전용면적 / 등기·건축물대장상 전용면적 우선
+            # 1) 명시적 원 전용면적 / 등기·건축물대장상 전용면적 우선 (소수점 3~4자리 및 앞 경계 지원)
             explicit_orig_patterns = [
-                r"(?:원\s*전용(?:면적)?|등기(?:부)?상\s*전용(?:면적)?|건축물대장상\s*전용(?:면적)?|전체\s*전용(?:면적)?|전유부분(?:면적)?)\s*[:：\(]?\s*(\d{1,3}(?:\.\d{1,2})?)\s*(?:㎡|m2)",
+                r"(?:원\s*전용(?:면적)?|등기(?:부)?상\s*전용(?:면적)?|건축물대장상\s*전용(?:면적)?|전체\s*전용(?:면적)?|전유부분(?:면적)?)\s*[:：\(]?\s*(?<![0-9\.])(\d{1,4}(?:\.\d{1,4})?)\s*(?:㎡|m2|m²)",
                 # '전용면적 84.92㎡ 중 지분 1/2 (42.46㎡)' 형태에서 '중' 앞의 전체 면적
-                r"(?:전용(?:면적)?|건물(?:면적)?)\s*[:：]?\s*(\d{1,3}(?:\.\d{1,2})?)\s*(?:㎡|m2)\s*중",
+                r"(?:전용(?:면적)?|건물(?:면적)?)\s*[:：]?\s*(?<![0-9\.])(\d{1,4}(?:\.\d{1,4})?)\s*(?:㎡|m2|m²)\s*중",
                 # 일반 '전용면적 84.92㎡' (단, '매각지분면적/지분면적' 직후는 제외)
-                r"(?<!지분)(?<!매각)전용(?:면적)?\s*[:：]?\s*(\d{1,3}(?:\.\d{1,2})?)\s*(?:㎡|m2)",
+                r"(?<!지분)(?<!매각)전용(?:면적)?\s*[:：]?\s*(?<![0-9\.])(\d{1,4}(?:\.\d{1,4})?)\s*(?:㎡|m2|m²)",
+                r"(?<!지분)(?<!매각)건물(?:면적)?\s*[:：]?\s*(?<![0-9\.])(\d{1,4}(?:\.\d{1,4})?)\s*(?:㎡|m2|m²)",
             ]
             for pat in explicit_orig_patterns:
                 m = re.search(pat, raw)
                 if m:
                     val = float(m.group(1))
-                    if 10.0 <= val <= 500.0:
-                        return val
+                    if 5.0 <= val <= 500.0:
+                        return round(val, 2)
 
             # 2) '84.92㎡ 중 42.46㎡' 패턴에서 앞의 전체 면적 보존 (대지/토지 문맥 제외)
-            for m in re.finditer(r"(\d{1,3}(?:\.\d{1,2})?)\s*(?:㎡|m2)\s*중\s*(?:지분|[\d\.]+|\d+\s*(?:/|분의)\s*\d+)", raw):
+            for m in re.finditer(r"(?<![0-9\.])(\d{1,4}(?:\.\d{1,4})?)\s*(?:㎡|m2|m²)\s*중\s*(?:지분|[\d\.]+|\d+\s*(?:/|분의)\s*\d+)", raw):
                 prefix = raw[max(0, m.start() - 12) : m.start()]
                 if any(k in prefix for k in ("대지", "토지", "임야", "전 ", "답 ")):
                     continue
                 val = float(m.group(1))
-                if 10.0 <= val <= 500.0:
-                    return val
+                if 5.0 <= val <= 500.0:
+                    return round(val, 2)
 
         return float(fallback_area_m2 or 0.0)
 
@@ -499,109 +500,26 @@ class CourtAuctionParser:
         min_bid_price: int,
         bid_deposit: int = 0,
         failed_count: Optional[int] = None,
+        court_name: str = "",
+        court_code: str = "",
+        address: str = "",
     ) -> Dict[str, Any]:
         """
         감정평가액, 최저매각가격, 매수신청보증금(입찰보증금), 유찰횟수의 정합성을 검증하고,
         유찰 차감액(감정가 - 최저가 = 20% 또는 30%)이나 입찰보증금(10% 또는 20%)이
-        감정가/최저가로 잘못 덮어써진 경우 이를 즉시 감지·복구합니다.
+        감정가/최저가로 잘못 덮어써진 경우 및 유찰횟수 불일치(예: 0회 표기이나 최저가 80%)를 감지·보정합니다.
         """
-        warnings: List[str] = []
-        app_p = appraisal_price
-        min_p = min_bid_price
-        dep_p = bid_deposit
+        from shared.auction_utils import validate_appraisal_and_min_bid as _validate_shared
 
-        # 케이스 A: 감정가가 최저가보다 작게 파싱된 경우 (차감액 20%/30% 또는 보증금 10%/20%가 감정가로 오매핑된 경우)
-        if app_p > 0 and min_p > app_p:
-            ratio_app_to_min = app_p / float(min_p)
-            # 1회 유찰(20% 저감) 시 차감액(20%)은 최저가(80%)의 정확히 25% (0.20 / 0.80 = 0.25)
-            if 0.24 <= ratio_app_to_min <= 0.26:
-                recovered_app = int(round(min_p / 0.80, -5))
-                warnings.append(
-                    f"유찰 차감액 또는 20% 보증금({app_p:,}원)이 감정가로 오매핑된 것을 감지하여 감정평가액({recovered_app:,}원)으로 복구"
-                )
-                app_p = recovered_app
-            # 1회 유찰(30% 저감) 시 차감액(30%)은 최저가(70%)의 약 42.86% (0.30 / 0.70)
-            elif 0.41 <= ratio_app_to_min <= 0.44:
-                recovered_app = int(round(min_p / 0.70, -5))
-                warnings.append(
-                    f"유찰 30% 차감액({app_p:,}원)이 감정가로 오매핑된 것을 감지하여 감정평가액({recovered_app:,}원)으로 복구"
-                )
-                app_p = recovered_app
-            # 입찰보증금(최저가의 10% 또는 20%)이 감정가로 들어간 경우
-            elif 0.09 <= ratio_app_to_min <= 0.11 or 0.19 <= ratio_app_to_min <= 0.21:
-                recovered_app = int(round(min_p / 0.80, -5)) if (failed_count and failed_count >= 1) else min_p
-                warnings.append(
-                    f"입찰보증금({app_p:,}원)이 감정가로 오매핑된 것을 감지하여 감정평가액({recovered_app:,}원)으로 복구"
-                )
-                if dep_p == 0:
-                    dep_p = app_p
-                app_p = recovered_app
-            else:
-                # 감정가와 최저가가 뒤바뀐 경우 스왑
-                app_p, min_p = min_p, app_p
-                warnings.append("최저매각가격이 감정평가액보다 커서 감정가·최저가 순서를 교정")
-
-        # 케이스 B: 유찰 차감액(감정가의 20% 또는 30%)이 최저매각가격(min_p)에 들어간 경우 (1회 유찰인데 min_p가 감정가의 정확히 20% 또는 30%인 경우)
-        if app_p > 0 and min_p > 0:
-            ratio_min_to_app = min_p / float(app_p)
-            if (failed_count in (None, 0, 1)) and (0.195 <= ratio_min_to_app <= 0.205):
-                # 1회 유찰 20% 차감액 또는 20% 재매각 보증금이 최저가로 들어간 경우 -> 실제 최저가는 80%
-                recovered_min = int(round(app_p * 0.80, -4))
-                warnings.append(
-                    f"20% 차감액/보증금({min_p:,}원)이 최저가로 오매핑된 것을 감지하여 1회 유찰 최저매각가격({recovered_min:,}원)으로 복구"
-                )
-                if dep_p == 0:
-                    dep_p = min_p
-                min_p = recovered_min
-            elif (failed_count in (None, 0, 1)) and (0.095 <= ratio_min_to_app <= 0.105):
-                # 10% 입찰보증금이 최저가로 들어간 경우
-                recovered_min = int(round(app_p * 0.80, -4)) if failed_count == 1 else app_p
-                warnings.append(
-                    f"10% 입찰보증금({min_p:,}원)이 최저가로 오매핑된 것을 감지하여 최저매각가격({recovered_min:,}원)으로 복구"
-                )
-                if dep_p == 0:
-                    dep_p = min_p
-                min_p = recovered_min
-
-        # 최종 보장: 최저매각가격 <= 감정평가액
-        if app_p > 0 and min_p > app_p:
-            min_p = app_p
-
-        # 유찰횟수 및 저감률 정합성 산출
-        if app_p > 0 and min_p > 0:
-            ratio = min_p / float(app_p)
-            if failed_count is None:
-                if ratio >= 0.95:
-                    inferred_failed = 0
-                elif ratio >= 0.68:
-                    inferred_failed = 1
-                elif ratio >= 0.48:
-                    inferred_failed = 2
-                elif ratio >= 0.34:
-                    inferred_failed = 3
-                else:
-                    inferred_failed = 4
-            else:
-                inferred_failed = failed_count
-                # 최저가 비율이 2회 유찰(64% 또는 49%) 구간인데 1회로 잡힌 경우 실제 저감 차수에 맞춰 교정
-                if inferred_failed == 1 and 0.46 <= ratio <= 0.66:
-                    inferred_failed = 2
-                elif inferred_failed == 1 and ratio >= 0.98:
-                    warnings.append("1회 유찰 사건이나 최저가가 감정가의 100%로 파싱되어 저감률 확인 필요")
-        else:
-            inferred_failed = failed_count or 0
-
-        if dep_p <= 0 and min_p > 0:
-            dep_p = int(round(min_p * 0.10, -4))
-
-        return {
-            "appraisal_price": app_p,
-            "min_bid_price": min_p,
-            "bid_deposit": dep_p,
-            "failed_count": inferred_failed,
-            "min_bid_ratio_pct": round((min_p / max(app_p, 1)) * 100.0, 1),
-            "validation_warnings": warnings,
-        }
+        return _validate_shared(
+            appraisal_price=appraisal_price,
+            min_bid_price=min_bid_price,
+            bid_deposit=bid_deposit,
+            failed_count=failed_count,
+            court_name=court_name,
+            court_code=court_code,
+            address=address,
+        )
 
     @classmethod
     def parse_multi_item_rows(
@@ -697,25 +615,76 @@ class DiscoScraper:
     """① 디스코: 지도에서 실제 팔린 가격 파싱 및 스크래핑"""
 
     @staticmethod
-    def parse_response(payload: Dict[str, Any]) -> DiscoData:
+    def parse_response(
+        payload: Dict[str, Any],
+        ssot_area_m2: float = 0.0,
+        ssot_property_type: str = "",
+        area_tolerance_m2: float = 5.0,
+    ) -> DiscoData:
+        from shared.auction_utils import is_mixed_complex_or_area_compatible
+
         sold_list = payload.get("nearby_sales", [])
+        matched_area: Optional[float] = None
+        matched_ptype = ""
+
         if sold_list:
-            avg_price = int(sum(x["price"] for x in sold_list) / len(sold_list))
-            top = sold_list[0]
-            recent_case = f"{top['date']} {top['name']} ({top['area_m2']}㎡) {top['price'] // 10000:,}만원 실거래"
-            pyeong_price = int(avg_price / max(top.get("area_m2", 59.0) / 3.3058, 1.0))
-            dist = int(top.get("distance_m", 110))
+            filtered_sales = []
+            for x in sold_list:
+                ok, _ = is_mixed_complex_or_area_compatible(
+                    ssot_area_m2=ssot_area_m2,
+                    ssot_property_type=ssot_property_type,
+                    candidate_area_m2=x.get("area_m2"),
+                    candidate_property_type=str(x.get("property_type") or ""),
+                    candidate_label=str(x.get("name") or ""),
+                    tolerance_m2=area_tolerance_m2,
+                )
+                if ok:
+                    filtered_sales.append(x)
+
+            if filtered_sales:
+                avg_price = int(sum(x["price"] for x in filtered_sales) / len(filtered_sales))
+                top = filtered_sales[0]
+                matched_area = float(top.get("area_m2") or 0.0) or None
+                matched_ptype = str(top.get("property_type") or "")
+                recent_case = f"{top['date']} {top['name']} ({top['area_m2']}㎡) {top['price'] // 10000:,}만원 실거래"
+                pyeong_price = int(avg_price / max(top.get("area_m2", 59.0) / 3.3058, 1.0))
+                dist = int(top.get("distance_m", 110))
+            else:
+                avg_price = 0
+                recent_case = "디스코 면적(±5㎡)/유형 불일치로 매칭 폐기 (시세 미검증)"
+                pyeong_price = 0
+                dist = int(sold_list[0].get("distance_m", 120))
         else:
             avg_price = int(payload.get("nearby_sold_price_avg", 0))
             recent_case = payload.get("recent_sold_case", "인근 실매각 사례 분석 완료")
             pyeong_price = int(payload.get("price_per_pyeong", 0))
             dist = int(payload.get("distance_m", 120))
+            cand_area = payload.get("matched_area_m2")
+            cand_ptype = str(payload.get("matched_property_type") or "")
+            if avg_price > 0 and (ssot_area_m2 > 0 or ssot_property_type):
+                ok, reason = is_mixed_complex_or_area_compatible(
+                    ssot_area_m2=ssot_area_m2,
+                    ssot_property_type=ssot_property_type,
+                    candidate_area_m2=cand_area,
+                    candidate_property_type=cand_ptype,
+                    candidate_label=recent_case,
+                    tolerance_m2=area_tolerance_m2,
+                )
+                if not ok:
+                    avg_price = 0
+                    pyeong_price = 0
+                    recent_case = f"디스코 매칭 폐기 ({reason})"
+                else:
+                    matched_area = float(cand_area) if cand_area else None
+                    matched_ptype = cand_ptype
 
         return DiscoData(
             nearby_sold_price_avg=avg_price,
             recent_sold_case=recent_case,
             price_per_pyeong=pyeong_price,
             distance_m=dist,
+            matched_area_m2=matched_area,
+            matched_property_type=matched_ptype,
             source_url=payload.get("source_url") or settings.DISCO_BASE_URL,
         )
 
@@ -730,10 +699,18 @@ class MolitScraper:
         lawd_cd: str,
         target_area_m2: float,
         bjdong_cd: str = "",
+        target_property_type: str = "",
+        area_tolerance_m2: float = 5.0,
+        fallback_estimated_price: int = 0,
     ) -> MolitData:
+        from shared.auction_utils import is_mixed_complex_or_area_compatible
+
         root = ET.fromstring(xml_text)
         items = root.findall(".//item")
-        tx_items: List[MolitTransactionItem] = []
+        real_tx_items: List[MolitTransactionItem] = []
+        est_fallback_prices: List[int] = []
+
+        fake_keywords = ("실거래API미연동", "감정가기준추정", "추정치")
 
         for item in items:
             dong = (item.findtext("법정동") or item.findtext("umdNm") or "").strip()
@@ -749,51 +726,131 @@ class MolitScraper:
             year = (item.findtext("년") or item.findtext("dealYear") or "2026").strip()
             month = (item.findtext("월") or item.findtext("dealMonth") or "10").strip().zfill(2)
             day = (item.findtext("일") or item.findtext("dealDay") or "01").strip().zfill(2)
-            bldg = (item.findtext("아파트") or item.findtext("연립다세대") or item.findtext("aptNm") or dong_name).strip()
+            bldg = (
+                item.findtext("아파트")
+                or item.findtext("연립다세대")
+                or item.findtext("단지")
+                or item.findtext("aptNm")
+                or dong_name
+            ).strip()
+            item_ptype = (item.findtext("물건종류") or item.findtext("propertyType") or "").strip()
+            if not item_ptype:
+                if item.findtext("오피스텔") is not None or "오피스텔" in bldg:
+                    item_ptype = "오피스텔"
+                elif item.findtext("연립다세대") is not None:
+                    item_ptype = "다세대(빌라)"
             floor_str = (item.findtext("층") or item.findtext("floor") or "1").strip()
             floor = int(re.sub(r"[^0-9-]", "", floor_str) or 1)
 
-            tx_items.append(
+            # 해제(취소) 거래 건(cdealType='O') 제외
+            cdeal_type = (item.findtext("cdealType") or item.findtext("해제여부") or "").strip().upper()
+            if cdeal_type == "O":
+                continue
+
+            # 감정가 단순 비율 추정 가짜 표본 행은 실거래 표본(transactions, total_tx_count)에서 분리
+            if any(fk in bldg for fk in fake_keywords):
+                if deal_amount > 0:
+                    est_fallback_prices.append(deal_amount)
+                continue
+
+            real_tx_items.append(
                 MolitTransactionItem(
                     contract_date=f"{year}-{month}-{day}",
                     building_name=bldg,
                     exclusive_area_m2=area_m2,
                     floor=floor,
                     deal_amount=deal_amount,
+                    property_type=item_ptype,
                 )
             )
 
-        # 유사 전용면적(±15㎡) 필터링
-        similar = [t for t in tx_items if abs(t.exclusive_area_m2 - target_area_m2) <= 15.0]
-        target_pool = similar if similar else tx_items
+        # SSOT 전용면적 ±5㎡(기본) 및 혼합단지 물건종류(아파트 vs 오피스텔) 동시 만족 필터링
+        matched_pool: List[MolitTransactionItem] = []
+        if target_area_m2 > 0:
+            for t in real_tx_items:
+                ok, _ = is_mixed_complex_or_area_compatible(
+                    ssot_area_m2=target_area_m2,
+                    ssot_property_type=target_property_type,
+                    candidate_area_m2=t.exclusive_area_m2,
+                    candidate_property_type=t.property_type,
+                    candidate_label=t.building_name,
+                    tolerance_m2=area_tolerance_m2,
+                )
+                if ok:
+                    matched_pool.append(t)
 
-        if target_pool:
-            prices = [t.deal_amount for t in target_pool]
+        # 동네 실거래 후보 면적 통계(min/max 및 대표 면적 분포) 산출 — 매칭 0건 시 면적 미스매치 즉시 진단용
+        cand_areas = sorted(t.exclusive_area_m2 for t in real_tx_items if t.exclusive_area_m2 > 0)
+        cand_area_min: Optional[float] = round(cand_areas[0], 2) if cand_areas else None
+        cand_area_max: Optional[float] = round(cand_areas[-1], 2) if cand_areas else None
+        cand_dist_labels: List[str] = []
+        if cand_areas:
+            from collections import Counter
+
+            bucket_counts = Counter(int(round(a)) for a in cand_areas)
+            cand_dist_labels = [
+                f"{area_int}㎡대({cnt}건)"
+                for area_int, cnt in bucket_counts.most_common(5)
+            ]
+
+        mismatch_diag = ""
+        if matched_pool:
+            prices = [t.deal_amount for t in matched_pool]
             avg_p = int(sum(prices) / len(prices))
             min_p = min(prices)
             max_p = max(prices)
+            trend_label = "강보합 (최근 3개월 실거래 지지)"
         else:
-            avg_p = min_p = max_p = 0
+            fallback_p = (
+                int(sum(est_fallback_prices) / len(est_fallback_prices))
+                if est_fallback_prices
+                else int(fallback_estimated_price or 0)
+            )
+            avg_p = min_p = max_p = fallback_p
+            if real_tx_items:
+                dist_str = ", ".join(cand_dist_labels) if cand_dist_labels else "면적정보 없음"
+                range_str = (
+                    f"{cand_area_min:.2f}~{cand_area_max:.2f}㎡"
+                    if (cand_area_min is not None and cand_area_max is not None)
+                    else "미확인"
+                )
+                ssot_label = f"{target_area_m2:.2f}㎡" if target_area_m2 > 0 else "미검증(0.00㎡)"
+                mismatch_diag = (
+                    f"조회 기준 면적(ssot_area)={ssot_label} (±{area_tolerance_m2:.0f}㎡) | "
+                    f"동네 실거래 후보 {len(real_tx_items)}건 전용면적 범위: {range_str} | "
+                    f"대표 면적 분포: {dist_str}"
+                )
+                trend_label = (
+                    f"시세 미검증 (동네 실거래 {len(real_tx_items)}건 존재하나 SSOT {ssot_label} "
+                    f"±{area_tolerance_m2:.0f}㎡/유형 일치 표본 0건 | 후보 면적 {range_str}, 분포: {dist_str})"
+                )
+                import logging as _logging
 
-        is_estimated_only = bool(tx_items) and all(
-            "실거래API미연동" in (t.building_name or "") for t in tx_items
-        )
-        trend_label = (
-            "실거래 API 미연동 (감정가 기준 추정치 · 국토부 공식 실거래가 확인 필요)"
-            if is_estimated_only
-            else ("강보합 (최근 3개월 실거래 지지)" if tx_items else "실거래 표본 확인 중")
-        )
+                _logging.getLogger(__name__).warning(
+                    "[MOLIT_AREA_MISMATCH] dong=%s lawd_cd=%s type=%s %s",
+                    dong_name,
+                    lawd_cd,
+                    target_property_type,
+                    mismatch_diag,
+                )
+            else:
+                trend_label = "시세 미검증 · 실거래 API 미연동 (감정가 기준 추정치 · 국토부 공식 실거래가 확인 필요)"
 
         return MolitData(
             dong_name=dong_name,
             lawd_cd=lawd_cd,
             bjdong_cd=bjdong_cd,
-            total_tx_count=len(tx_items),
+            total_tx_count=len(matched_pool),
             similar_area_avg_price=avg_p,
             min_deal_price=min_p,
             max_deal_price=max_p,
             recent_trend=trend_label,
-            transactions=tx_items[:8],
+            transactions=matched_pool[:8],
+            candidate_total_count=len(real_tx_items),
+            candidate_area_min=cand_area_min,
+            candidate_area_max=cand_area_max,
+            candidate_area_distribution=cand_dist_labels,
+            mismatch_diagnostic=mismatch_diag,
         )
 
     @staticmethod
@@ -804,8 +861,9 @@ class MolitScraper:
     ) -> str:
         """국토부 실거래가 OpenAPI 실시간 호출 (최근 3개월 동적 조회, 물건종류별 엔드포인트 분기)"""
         from datetime import date as _date
+        from urllib.parse import unquote
 
-        api_key = settings.MOLIT_API_KEY
+        api_key = unquote(settings.MOLIT_API_KEY) if settings.MOLIT_API_KEY else ""
         api_base = settings.MOLIT_API_BASE_URL
         if not api_key or not api_base or len(lawd_cd) < 5:
             return "<response><body><items></items></body></response>"
@@ -830,8 +888,9 @@ class MolitScraper:
                     mo = 12
                     yr -= 1
 
+        merged_items_xml: List[str] = []
         try:
-            with httpx.Client(headers=DEFAULT_HEADERS, timeout=5.0) as client:
+            with httpx.Client(headers=DEFAULT_HEADERS, timeout=8.0) as client:
                 for ymd in target_months:
                     resp = client.get(
                         endpoint,
@@ -839,14 +898,23 @@ class MolitScraper:
                             "serviceKey": api_key,
                             "LAWD_CD": lawd_cd[:5],
                             "DEAL_YMD": ymd,
-                            "numOfRows": "100",
+                            "numOfRows": "1000",
                             "pageNo": "1",
                         },
                     )
                     if resp.status_code == 200 and "<item>" in resp.text:
-                        return resp.text
+                        if len(target_months) == 1:
+                            return resp.text
+                        try:
+                            root = ET.fromstring(resp.text)
+                            for it in root.findall(".//item"):
+                                merged_items_xml.append(ET.tostring(it, encoding="unicode"))
+                        except Exception:
+                            return resp.text
         except Exception:
             pass
+        if merged_items_xml:
+            return f"<response><body><items>{''.join(merged_items_xml)}</items></body></response>"
         return "<response><body><items></items></body></response>"
 
 
@@ -1697,19 +1765,49 @@ class NaverLandScraper:
         jeonse_prices: List[int],
         verified_property_type: str = "",
         verification_source: str = "",
+        ssot_area_m2: float = 0.0,
+        ssot_property_type: str = "",
+        matched_area_m2: Optional[float] = None,
+        matched_property_type: str = "",
+        area_tolerance_m2: float = 5.0,
     ) -> NaverLandData:
-        sale_min = min(sale_prices) if sale_prices else 0
-        sale_avg = int(sum(sale_prices) / len(sale_prices)) if sale_prices else 0
-        jeonse_avg = int(sum(jeonse_prices) / len(jeonse_prices)) if jeonse_prices else 0
+        from shared.auction_utils import is_mixed_complex_or_area_compatible
+
+        eff_sales = list(sale_prices or [])
+        eff_jeonses = list(jeonse_prices or [])
+        eff_source = verification_source
+        eff_matched_area = matched_area_m2
+
+        if (eff_sales or eff_jeonses) and (ssot_area_m2 > 0 or ssot_property_type):
+            ok, reason = is_mixed_complex_or_area_compatible(
+                ssot_area_m2=ssot_area_m2,
+                ssot_property_type=ssot_property_type,
+                candidate_area_m2=matched_area_m2,
+                candidate_property_type=matched_property_type,
+                candidate_label=complex_name,
+                tolerance_m2=area_tolerance_m2,
+            )
+            if not ok:
+                eff_sales = []
+                eff_jeonses = []
+                eff_matched_area = None
+                eff_source = f"네이버부동산 매칭 폐기 ({reason})"
+
+        sale_min = min(eff_sales) if eff_sales else 0
+        sale_avg = int(sum(eff_sales) / len(eff_sales)) if eff_sales else 0
+        jeonse_avg = int(sum(eff_jeonses) / len(eff_jeonses)) if eff_jeonses else 0
 
         return NaverLandData(
             complex_or_area_name=complex_name,
             asking_sale_min=sale_min,
             asking_sale_avg=sale_avg,
             asking_jeonse_avg=jeonse_avg,
-            active_listing_count=len(sale_prices) + len(jeonse_prices),
-            verified_property_type=verified_property_type,
-            verification_source=verification_source,
+            active_listing_count=len(eff_sales) + len(eff_jeonses),
+            jeonse_listing_count=len(eff_jeonses),
+            jeonse_is_verified=len(eff_jeonses) > 0,
+            matched_area_m2=eff_matched_area,
+            verified_property_type=verified_property_type or ssot_property_type,
+            verification_source=eff_source,
         )
 
 

@@ -382,6 +382,178 @@ def fetch_courtauction_live_status(
             client.close()
 
 
+def _parse_area_number_m2(text: str, min_val: float = 5.0, max_val: float = 1000.0) -> float:
+    """
+    텍스트에서 ㎡/m2 단위 면적 숫자를 안전하게 추출합니다.
+    - 소수점 최대 4자리(예: '28.306㎡', '12.0913㎡') 및 콤마 천단위를 정확히 파싱합니다.
+    - 숫자 앞 경계(?<![0-9\\.])를 강제하여 '28.306㎡'의 소수부 '306'이 정수 '306.0㎡'로 오파싱되는 버그를 원천 차단합니다.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return 0.0
+    for m in re.finditer(r"(?<![0-9\.,])(\d{1,3}(?:,\d{3})+|\d{1,5})(?:\.(\d{1,4}))?\s*(?:㎡|m2|m²)", raw):
+        int_part = m.group(1).replace(",", "")
+        dec_part = m.group(2)
+        num_str = f"{int_part}.{dec_part}" if dec_part is not None else int_part
+        try:
+            val = float(num_str)
+        except ValueError:
+            continue
+        if min_val <= val <= max_val:
+            return round(val, 2)
+    return 0.0
+
+
+def _parse_positive_float(val: Any) -> float:
+    if val is None:
+        return 0.0
+    s = str(val).replace(",", "").strip()
+    m = re.search(r"(?<![0-9\.])(\d+(?:\.\d{1,6})?)", s)
+    if not m:
+        return 0.0
+    try:
+        num = float(m.group(1))
+        return num if num > 0 else 0.0
+    except ValueError:
+        return 0.0
+
+
+def parse_pgj15b_exclusive_area_and_land_share(
+    dma_result: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    대법원 물건상세 API(PGJ15B) 응답(dma_result)에서 집합건물/오피스텔/주거용 물건의
+    SSOT 전용면적(㎡)과 대지권면적(㎡)을 정확히 추출합니다.
+
+    - 전용면적 우선순위:
+      1) gdsDspslObjctLst 중 전유(rletDvsDts == '전유') 항목의 objctArDts / pjbBuldList
+      2) bldSdtrDtlLstAll 중 전유(rletDvsDts == '전유') 행의 bldSdtrDtlDts (1동 전체 층별 연면적 혼입 차단)
+      3) gdsDspslObjctLst[0]의 objctArDts / pjbBuldList
+    - 대지권면적(rgltLandLstAll):
+      1) rgltRateNmrtVal(분자) / rgltRateDnmnVal(분모) × 전체 대지면적(landArDts 또는 landAr)
+      2) rgltLandDtlDts 내 명시적 '대지권 ... ㎡' 표기
+    - 파싱 실패·누락 시 임의 폴백(59㎡, 감정가 역산, 전용×0.45 등)을 절대 수행하지 않고 0.0 및 AREA_UNVERIFIED 상태로 반환합니다.
+    """
+    objs = dma_result.get("gdsDspslObjctLst") or []
+    bld_all = dma_result.get("bldSdtrDtlLstAll") or []
+    land_all = dma_result.get("rgltLandLstAll") or []
+
+    exclusive_area = 0.0
+    area_source = ""
+
+    # 1) gdsDspslObjctLst: 전유 항목 최우선, 없으면 첫 항목
+    obj_candidates: List[dict] = []
+    if isinstance(objs, list):
+        jeonyu_objs = [
+            o for o in objs if isinstance(o, dict) and "전유" in str(o.get("rletDvsDts") or "")
+        ]
+        other_objs = [
+            o for o in objs if isinstance(o, dict) and o not in jeonyu_objs
+        ]
+        obj_candidates = jeonyu_objs + other_objs[:1]
+
+    for obj in obj_candidates:
+        is_jeonyu = "전유" in str(obj.get("rletDvsDts") or "")
+        area_text = " ".join(
+            str(x).strip()
+            for x in (obj.get("objctArDts") or "", obj.get("pjbBuldList") or "")
+            if x
+        )
+        if not area_text:
+            continue
+        parsed = extract_original_exclusive_area_m2(area_text, fallback_area_m2=0.0)
+        if parsed <= 0 and (is_jeonyu or not re.search(r"대지|토지|임야|전\s|답\s", area_text)):
+            parsed = _parse_area_number_m2(area_text, min_val=5.0, max_val=500.0)
+        if parsed > 0:
+            exclusive_area = round(parsed, 2)
+            area_source = "pgj15b.gdsDspslObjctLst"
+            break
+
+    # 2) bldSdtrDtlLstAll: 오직 '전유' 행(rletDvsDts에 '전유' 포함)에서만 보조 추출 (1동 전체 층별 면적 혼입 원천 차단)
+    if exclusive_area <= 0 and isinstance(bld_all, list):
+        for grp in bld_all:
+            rows = grp if isinstance(grp, list) else [grp]
+            for brow in rows:
+                if not isinstance(brow, dict):
+                    continue
+                dvs = str(brow.get("rletDvsDts") or "").strip()
+                if "전유" not in dvs:
+                    continue
+                dts = str(brow.get("bldSdtrDtlDts") or "").strip()
+                if not dts:
+                    continue
+                parsed = extract_original_exclusive_area_m2(dts, fallback_area_m2=0.0)
+                if parsed <= 0:
+                    parsed = _parse_area_number_m2(dts, min_val=5.0, max_val=500.0)
+                if parsed > 0:
+                    exclusive_area = round(parsed, 2)
+                    area_source = "pgj15b.bldSdtrDtlLstAll.전유"
+                    break
+            if exclusive_area > 0:
+                break
+
+    # 3) 대지권면적(rgltLandLstAll): landArDts × (rgltRateNmrtVal / rgltRateDnmnVal) 우선 계산
+    land_share_total = 0.0
+    land_source = ""
+    if isinstance(land_all, list):
+        for grp in land_all:
+            rows = grp if isinstance(grp, list) else [grp]
+            for lrow in rows:
+                if not isinstance(lrow, dict):
+                    continue
+                nmrt = _parse_positive_float(lrow.get("rgltRateNmrtVal"))
+                dnmn = _parse_positive_float(lrow.get("rgltRateDnmnVal"))
+                land_total = _parse_area_number_m2(
+                    str(lrow.get("landArDts") or lrow.get("landAr") or ""),
+                    min_val=0.1,
+                    max_val=10_000_000.0,
+                )
+                if land_total <= 0:
+                    land_total = _parse_positive_float(lrow.get("landAr"))
+
+                if nmrt > 0 and dnmn > 0 and land_total > 0:
+                    share_val = land_total * (nmrt / dnmn)
+                    if 0.01 <= share_val <= land_total + 1e-6:
+                        land_share_total += share_val
+                        land_source = "pgj15b.rgltLandLstAll.ratio"
+                        continue
+
+                # 비율 분자/분모가 누락된 경우에만 rgltLandDtlDts의 명시적 대지권 면적 텍스트 파싱
+                ldts = str(lrow.get("rgltLandDtlDts") or "").strip()
+                if ldts:
+                    m_ratio = re.search(
+                        r"(?<![0-9\.])(\d+(?:\.\d{1,6})?)\s*(?:㎡|m2|m²)?\s*중\s*(?<![0-9\.])(\d+(?:\.\d{1,6})?)",
+                        ldts,
+                    )
+                    if m_ratio:
+                        tot_v = float(m_ratio.group(1))
+                        part_v = float(m_ratio.group(2))
+                        if 0.01 <= part_v <= tot_v:
+                            land_share_total += part_v
+                            land_source = "pgj15b.rgltLandDtlDts.part"
+                            continue
+                    m_explicit = re.search(
+                        r"대지권(?:면적|지분)?[^\d]{0,12}(?<![0-9\.])(\d{1,4}(?:\.\d{1,4})?)\s*(?:㎡|m2|m²)",
+                        ldts,
+                    )
+                    if m_explicit:
+                        land_share_total += float(m_explicit.group(1))
+                        land_source = "pgj15b.rgltLandDtlDts.explicit"
+
+    land_share_m2 = round(land_share_total, 2) if land_share_total > 0 else 0.0
+    area_unverified = exclusive_area <= 0.0
+    land_share_unverified = land_share_m2 <= 0.0
+
+    return {
+        "exclusive_area_m2": exclusive_area,
+        "land_share_m2": land_share_m2,
+        "area_source": area_source,
+        "land_source": land_source,
+        "area_verification_status": "AREA_UNVERIFIED" if area_unverified else "VERIFIED",
+        "land_share_unverified": land_share_unverified,
+    }
+
+
 def _extract_official_approval_and_floors(
     bld_detail_all: Any,
     eval_points: Any,
@@ -457,11 +629,13 @@ def fetch_courtauction_item_detail(
         return None
 
     candidates: List[str] = []
-    if court_code or court_name or address:
+    explicit_court_scope = bool((court_code or "").strip() or (court_name or "").strip() or (address or "").strip())
+    if explicit_court_scope:
         candidates = infer_candidate_court_codes(
             court_code=court_code, court_name=court_name, address=address
         )
-    if search_all_capital_courts:
+    # 관할법원/소재지가 명시된 경우 타 법원 동일 사건번호(예: 수원 vs 인천 2025타경1373) 혼입 방지를 위해 전체 법원 폴백 차단
+    if search_all_capital_courts and not explicit_court_scope:
         for cc in CAPITAL_COURT_SEARCH_ORDER:
             if cc not in candidates:
                 candidates.append(cc)
@@ -562,37 +736,17 @@ def fetch_courtauction_item_detail(
             else:
                 prop_type = "아파트"
 
-        area_text = " ".join(
-            str(x)
-            for x in (
-                obj0.get("objctArDts") or "",
-                obj0.get("pjbBuldList") or "",
-            )
-            if x
-        )
-        exclusive_area = extract_original_exclusive_area_m2(area_text, fallback_area_m2=0.0)
-        if exclusive_area <= 0:
-            m_area = re.search(r"(\d{1,3}(?:\.\d{1,2})?)\s*(?:㎡|m2)", area_text)
-            if m_area:
-                val = float(m_area.group(1))
-                if 8.0 <= val <= 500.0:
-                    exclusive_area = round(val, 2)
-
-        land_share_m2 = 0.0
-        if isinstance(land_all, list):
-            for grp in land_all:
-                rows = grp if isinstance(grp, list) else [grp]
-                for lrow in rows:
-                    if isinstance(lrow, dict):
-                        ldts = str(lrow.get("rgltLandDtlDts") or lrow.get("landAr") or "")
-                        m_ld = re.search(r"(\d{1,4}(?:\.\d{1,2})?)\s*(?:㎡|m2)", ldts)
-                        if m_ld:
-                            land_share_m2 += float(m_ld.group(1))
+        parsed_area = parse_pgj15b_exclusive_area_and_land_share(res_data)
+        exclusive_area = float(parsed_area["exclusive_area_m2"])
+        land_share_m2 = float(parsed_area["land_share_m2"])
+        area_verification_status = str(parsed_area["area_verification_status"])
+        land_share_unverified = bool(parsed_area["land_share_unverified"])
 
         appraisal_price = int(dxdy.get("aeeEvlAmt") or obj0.get("aeeEvlAmt") or 0)
         min_bid_price = int(dxdy.get("fstPbancLwsDspslPrc") or 0)
         auction_date = _fmt_ymd(dxdy.get("dspslDxdyYmd"))
-        failed_count = int(dxdy.get("flbdNcnt") or 0)
+        raw_failed_val = dxdy.get("flbdNcnt")
+        failed_count = int(raw_failed_val) if raw_failed_val not in (None, "") else None
 
         for drow in reversed(dxdys):
             if str(drow.get("auctnDxdyKndCd") or "") == "01" and drow.get("tsLwsDspslPrc"):
@@ -601,6 +755,31 @@ def fetch_courtauction_item_detail(
                 if not auction_date and drow.get("dxdyYmd"):
                     auction_date = _fmt_ymd(drow["dxdyYmd"])
                 break
+
+        # 법원 원본 유찰 횟수(flbdNcnt)가 누락되었거나 0으로 들어왔을 때 기일 내역 및 최저가/감정가 비율로 교차 검증
+        if (failed_count is None or failed_count == 0) and appraisal_price > 0 and min_bid_price > 0:
+            from shared.auction_utils import validate_appraisal_and_min_bid as _val_court_prices
+
+            dxdys_fail_cnt = sum(
+                1
+                for drow in dxdys
+                if isinstance(drow, dict)
+                and "유찰" in str(drow.get("auctnDxdyRsltNm") or drow.get("auctnDxdyRsltCdNm") or "")
+            )
+            if dxdys_fail_cnt > 0:
+                failed_count = dxdys_fail_cnt
+            else:
+                v_chk = _val_court_prices(
+                    appraisal_price=appraisal_price,
+                    min_bid_price=min_bid_price,
+                    failed_count=failed_count,
+                    court_name=official_court_name,
+                    court_code=official_court_code,
+                    address=official_addr,
+                )
+                failed_count = int(v_chk["failed_count"])
+        elif failed_count is None:
+            failed_count = 0
 
         # 공식 지분매각 판별 (분자/분모 > 0 또는 비고/지분표기)
         stk_num = int(obj0.get("dspslStkNmrtVal") or 0)
@@ -649,6 +828,10 @@ def fetch_courtauction_item_detail(
             "property_type": prop_type,
             "exclusive_area_m2": exclusive_area,
             "land_share_m2": round(land_share_m2, 2),
+            "area_verification_status": area_verification_status,
+            "land_share_unverified": land_share_unverified,
+            "area_source": parsed_area["area_source"],
+            "land_source": parsed_area["land_source"],
             "appraisal_price": appraisal_price,
             "min_bid_price": min_bid_price,
             "failed_count": failed_count,

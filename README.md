@@ -50,6 +50,11 @@ auction-radar/
 │   ├── db.py                      # MySQL 커넥션 및 스키마 초기화 (collector_jobs/runs/heartbeat 포함)
 │   ├── models.py                  # 공유 Pydantic 스키마 (AuctionProperty, CountryHouseAuction, CollectorJob 등)
 │   ├── auction_utils.py           # 순수 파싱/정규화 유틸 (사건번호·법원코드·법정동·지분매각 판별)
+│   ├── subway_stations.py         # 수도권 648개 전철·GTX 역 오프라인 격자 인덱스
+│   ├── location_intel.py          # 역세권·초품아·학군티어(S/A/B/C)·카카오 학원가(AC5) 통합 분석 & 30일 DB 캐시
+│   ├── data/
+│   │   ├── capital_subway_stations.json  # 수도권 전철·지하철·GTX 648개 역 좌표/노선
+│   │   └── seoul_schools.json            # 서울 초·중·고 1,309개 학교 좌표
 │   └── jobs_store.py              # DB 트리거 큐(collector_jobs) · 실행이력(collector_runs) · 워커 Heartbeat
 ├── collector/                     # 독립 수집기 프로세스 (스케줄러 + DB 트리거 워커 + CLI)
 │   ├── sources/
@@ -84,8 +89,9 @@ auction-radar/
 
 ## 3. 향후 수정사항 발생 시 빠른 가이드 (How to Modify)
 
-1. **필터링 기준이나 전세보증보험 한도율(126%)·미납관리비 기준을 바꾸고 싶을 때**
-   - `app/config.py`: `JEONSE_INSURANCE_RATIO` (`1.26`), `COMMON_MGMT_FEE_ASSUMPTION_RATIO` (`0.75`), `MAX_ACCEPTABLE_UNPAID_MGMT_FEE` (`10_000_000`) 수정
+1. **필터링 기준·꿀매물 TOP 10 조건·전세보증보험 한도율(126%)·미납관리비 기준을 바꾸고 싶을 때**
+   - `shared/config.py`: `JEONSE_INSURANCE_RATIO` (`1.26`), `COMMON_MGMT_FEE_ASSUMPTION_RATIO` (`0.75`), `MAX_ACCEPTABLE_UNPAID_MGMT_FEE` (`10_000_000`), `HONEY_TOP10_MAX_MIN_BID` (`1_200_000_000`), `HONEY_TOP10_MIN_AREA_M2` (`49.0`), `HONEY_TOP10_PREFERRED_CITY` (`서울`) 수정
+   - `app/screener.py`: `select_honey_deals_top10()` 가중치(대단지 24 · 가격 24 · 권리 16 · 역세권 18 · 학군/초품아/학원가 18) 수정
    - `app/analyzer.py`: `evaluate_and_recommend()` 내 필터 조건 또는 가중치 수정
 2. **입찰가 추천 공식이나 낙찰 확률 시뮬레이션 곡선을 조정하고 싶을 때**
    - `app/analyzer.py`의 `evaluate_and_recommend()` 및 `simulate_bid_for_property()` 수정
@@ -100,20 +106,45 @@ auction-radar/
 
 ---
 
-## 4. 백그라운드 무중단 운영 및 크론잡 관리
+## 4. 정기 스케줄(주기적 작업) 및 백그라운드 무중단 운영
 
-이 프로젝트는 세션이 닫히거나 서버가 재부팅되어도 계속 동작하도록 **OS `crontab` + `setsid` 독립 데몬**으로 운영할 수 있습니다.
+이 프로젝트는 세션이 닫히거나 서버가 재부팅되어도 계속 동작하도록 **OS `crontab` 워치독(`setsid` 독립 데몬) + 프로세스 내 `APScheduler` 정기 스케줄** 2단계로 운영됩니다.
 
-### Linux `crontab` 설정 예시 (`crontab -e`)
+> [!NOTE]
+> 현재 서버 시스템 타임존은 **`UTC` (`Etc/UTC`)** 기준이므로, 아래 `APScheduler` 시각은 서버 기준 **`UTC`**와 한국 시각(**`KST = UTC+9`**)을 함께 표기했습니다.
+
+### A. OS `crontab` 무중단 워치독 (`crontab -e`)
+| 주기 | 스크립트 | 역할 |
+|---|---|---|
+| `@reboot`, `*/5 * * * *` | `scripts/keepalive.sh` | FastAPI 웹 서버(`:8080`) · 텔레그램 봇 폴러 · 앱 알림 스케줄러 무중단 유지 |
+| `@reboot`, `*/5 * * * *` | `scripts/keepalive_collector.sh` | 독립 수집기 워커(`python -m collector worker`) 무중단 유지 (2초 주기 DB 트리거 큐 폴링 · 15초 주기 Heartbeat) |
+
 ```cron
-# 1. 웹 서비스 + 텔레그램 봇 무중단 유지 (포트 8080)
+# 1. 웹 서비스 + 텔레그램 봇 + 앱 정기알림 스케줄러 무중단 유지 (포트 8080)
 @reboot /path/to/auction-radar/scripts/keepalive.sh
 */5 * * * * /path/to/auction-radar/scripts/keepalive.sh
 
-# 2. 독립 수집기 워커(정기 스케줄러 + DB 트리거 큐 소비) 무중단 유지
+# 2. 독립 수집기 워커(정기 수집 스케줄러 + DB 트리거 큐 소비) 무중단 유지
 @reboot /path/to/auction-radar/scripts/keepalive_collector.sh
 */5 * * * * /path/to/auction-radar/scripts/keepalive_collector.sh
 ```
+
+### B. 독립 수집기 워커 정기 스케줄 (`collector/worker.py`)
+| Job ID | 실행 주기 (UTC / KST) | 작업 유형 | 수행 내용 |
+|---|---|---|---|
+| `sched_daily_residential_sync` | 매일 `09:00 UTC` (KST `18:00`) | `residential_sync` | 서울·경기 주거용(아파트·오피스텔·빌라·연립) 1회 이상 유찰 물건 실시간 수집 (지분매각 원천제외) |
+| `sched_daily_status_sync` | 매일 `17:30 UTC` (KST 익일 `02:30`) | `status_sync` | 대법원 당일 개찰 결과(낙찰·유찰·취하·종료) 상태 동기화 |
+| `sched_weekly_country_house_sync` | 매주 일 `04:00 UTC` (KST `13:00`) | `country_house_sync` | 서울·경기 전원주택·단독주택 수집 & 상세/썸네일 보강 (DB 적재 전용 · 텔레그램 미발송) |
+| `sched_weekly_full_refresh` | 매주 월 `08:45 UTC` (KST `17:45`) | `full_refresh` | 주간 텔레그램 리포트 직전 전체 매물 최신화 · 검색이력 동기화 · 안전관심풀 갱신 |
+
+### C. 앱 텔레그램 정기 알림 스케줄 (`app/main.py` → `app/weekly_job.py`)
+| Job ID | 실행 주기 (UTC / KST) | 실행 함수 | 발송 내용 (`TELEGRAM_BOT_2`) |
+|---|---|---|---|
+| `weekly_auction_scrape_notify` | 매주 월 `09:05 UTC` (KST `18:05`) | `run_weekly_report_notify()` | ① 매력매물 리포트 · 간편 요약표 · 과거 낙찰 시뮬레이션 → ② 신규 안전관심풀(`NEW`) 알림 → ③ 조회사건 추가 유찰 알림 → ④ 500세대+ 대단지 신규/추가유찰 알림 → ⑤ **맨 마지막: 🏆 꿀매물 TOP 10 (서울·대단지·역세권·학군/초품아/학원가·12억↓·20평대↑, 단일 메시지 + 사건번호 즉시분석 버튼)** |
+| `daily_large_apt_auction_alert` | 매일 `09:15 UTC` (KST `18:15`) | `run_daily_alert_batch()` | 일일 수집 직후 안전관심풀(`watchlist_pool`) 동기화 + 신규 안전매물(`NEW`) 및 미발송 500세대+ 대단지 아파트 알림 발송 |
+
+- **입지·학군 캐시 (`property_location_cache`, TTL 30일)**: `shared/location_intel.py`가 꿀매물 TOP 10 산출 시 오프라인 역세권(648역)·초품아(서울 1,309교) + `KAKAO_REST_API_KEY` 학원가 밀집도(`AC5`, 반경 800m)·누락 좌표 지오코딩 결과를 MySQL에 30일간 캐싱하여 중복 호출을 방지합니다.
+- **수동 조회 / 즉시 발송**: 텔레그램에서 `/top10`, `/꿀매물`, `🏆 꿀매물 TOP 10` 버튼 또는 REST API `GET /api/honey-top10`, `POST /api/telegram/send-honey-top10`, `GET /api/cron/status`로 언제든 확인·발송할 수 있습니다.
 
 ### 수집기 CLI 및 서버 재시작 / 테스트 방법
 ```bash
@@ -142,8 +173,7 @@ uv run pytest -v
 웹 대시보드에서 카카오맵/로드뷰를 사용할 때, 특히 **Tailscale 원격 접속 환경**에서 자주 겪는 오류와 해결 체크리스트입니다.
 
 ### A. 환경변수 설정
-- `~/.env` (또는 프로젝트 루트 `.env`)에 `KAKAO_JS_KEY`를 설정합니다.
-- 반드시 REST API 키가 아닌 **JavaScript 키**를 입력해야 합니다.
+- `~/.env` (또는 프로젝트 루트 `.env`)에 `KAKAO_JS_KEY`(웹 대시보드 카카오맵·로드뷰용, 반드시 **JavaScript 키**)와 `KAKAO_REST_API_KEY`(서버 백엔드 학원가 밀집도 `AC5` 조회·누락 좌표 지오코딩용 **REST API 키**)를 설정합니다.
 - `.env`의 키 값을 새로 넣거나 변경한 경우에만 서버를 재시작하면 되며, 카카오 디벨로퍼스 콘솔 설정만 바꾼 경우에는 **서버 재시작 없이 브라우저 새로고침**으로 즉시 반영됩니다.
 
 ### B. Tailscale IP(`100.x.x.x`) 등록 시 `시스템에 예약된 URL 호스트입니다` 오류

@@ -1,6 +1,9 @@
 """Compatibility re-export of `shared.models`."""
 
 from shared.models import (  # noqa: F401
+    AREA_STATUS_SANITY_FAILED,
+    AREA_STATUS_UNVERIFIED,
+    AREA_STATUS_VERIFIED,
     AsilData,
     AuctionProperty,
     BdsPlanetData,
@@ -24,6 +27,7 @@ from shared.models import (  # noqa: F401
     JOB_TYPE_RESIDENTIAL_SYNC,
     JOB_TYPE_STATUS_SYNC,
     MolitData,
+    MolitJeonseItem,
     MolitTransactionItem,
     NaverLandData,
     OfficialPriceData,

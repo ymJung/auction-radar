@@ -98,20 +98,25 @@ def _normalize_property_type(raw_usg_nm: str, fallback_label: str, address: str)
 
 
 def _extract_area_from_row(row: Dict[str, Any]) -> float:
+    """
+    대법원 목록 행에서 전용면적을 추출합니다.
+    - 소수점 3~4자리(예: 28.306㎡) 오파싱 방지를 위해 앞 경계(?<![0-9\\.])를 적용합니다.
+    - 파싱 실패 시 84.0㎡/45.0㎡ 같은 임의 폴백을 금지하고 0.0을 반환하여 AREA_UNVERIFIED로 마킹되게 합니다.
+    """
     conv = str(row.get("convAddr") or "")
     area_list = str(row.get("areaList") or "")
     combined = f"{conv} {area_list}".strip()
 
     orig = CourtAuctionParser.extract_original_exclusive_area_m2(combined, fallback_area_m2=0.0)
-    if orig >= 10.0:
+    if orig >= 5.0:
         return round(orig, 2)
 
-    m = re.search(r"(\d{1,3}(?:\.\d{1,2})?)\s*(?:㎡|m2)", combined)
+    m = re.search(r"(?<![0-9\.])(\d{1,4}(?:\.\d{1,4})?)\s*(?:㎡|m2|m²)", combined)
     if m:
         val = float(m.group(1))
-        if 10.0 <= val <= 400.0:
+        if 5.0 <= val <= 400.0:
             return round(val, 2)
-    return 84.0 if "아파트" in str(row.get("dspslUsgNm") or "") else 45.0
+    return 0.0
 
 
 def _extract_structure_from_conv(conv_addr: str) -> str:
@@ -249,11 +254,13 @@ def _build_auction_property_from_court_row(
 
     # 감정가 기반 합리적 기준 시세 추정 (정밀분석 실행 시 6대 사이트 실시간 교차검증으로 교체)
     est_market = int(round(appraisal_price * 1.02, -5))
-    est_jeonse = int(round(est_market * (0.62 if "서울" in address else 0.68), -5))
+    # 실제 전세 매물/실거래 표본이 0건이므로 일괄비율(62~68%) 자동 생성 금지 -> 0(미확인) 처리
+    est_jeonse = 0
     est_official = int(round(appraisal_price * 0.68, -5))
     est_ins_126 = int(round(est_official * 1.26, -4))
-    pyeong = max(orig_area / 3.3058, 1.0)
-    price_per_pyeong = int(round(est_market / pyeong, -4))
+    pyeong = (orig_area / 3.3058) if orig_area > 0 else 0.0
+    price_per_pyeong = int(round(est_market / pyeong, -4)) if pyeong > 0 else 0
+    area_unverified = orig_area <= 0.0
 
     bid_deposit = int(round(min_bid_price * (0.20 if "재매각" in mul_bigo else 0.10), -4))
     structure = _extract_structure_from_conv(conv_addr)
@@ -267,7 +274,9 @@ def _build_auction_property_from_court_row(
         address=address,
         exclusive_area_m2=orig_area,
         original_exclusive_area_m2=orig_area,
-        land_share_m2=round(orig_area * 0.42, 2),
+        land_share_m2=0.0,
+        area_verification_status="AREA_UNVERIFIED" if area_unverified else "VERIFIED",
+        land_share_unverified=True,
         appraisal_price=appraisal_price,
         min_bid_price=min_bid_price,
         bid_deposit=bid_deposit,
@@ -325,10 +334,12 @@ def _build_auction_property_from_court_row(
         ),
         naver_land=NaverLandData(
             complex_or_area_name=complex_name,
-            asking_sale_min=int(round(est_market * 1.02, -5)),
-            asking_sale_avg=int(round(est_market * 1.05, -5)),
+            asking_sale_min=0,
+            asking_sale_avg=0,
             asking_jeonse_avg=est_jeonse,
             active_listing_count=0,
+            jeonse_listing_count=0,
+            jeonse_is_verified=False,
             verified_property_type=prop_type,
             verification_source="대법원 법원경매정보 공식 용도코드",
         ),
@@ -358,11 +369,18 @@ def collect_live_residential_auctions(
         upsert_property,
     )
 
+    from shared.auction_utils import (
+        AuctionMergeIntegrityError,
+        assert_auction_merge_integrity,
+        make_auction_composite_key,
+    )
+
     today_str = date.today().isoformat()
     history = load_winning_history()
     existing_props = load_all_properties(attractive_only=False)
-    existing_by_case_item: Dict[Tuple[str, int], AuctionProperty] = {
-        (normalize_case_no(p.case_no), int(p.item_no)): p for p in existing_props
+    existing_by_composite_key: Dict[Tuple[str, str, int], AuctionProperty] = {
+        make_auction_composite_key(p.court_code, p.case_no, p.item_no, p.court_name): p
+        for p in existing_props
     }
 
     stats: Dict[str, Any] = {
@@ -373,6 +391,7 @@ def collect_live_residential_auctions(
         "inserted_new": 0,
         "updated_existing": 0,
         "excluded_share_sale": 0,
+        "merge_mismatch_aborted": 0,
         "skipped_low_failed": 0,
         "skipped_past_date": 0,
         "ip_blocked": False,
@@ -380,7 +399,7 @@ def collect_live_residential_auctions(
         "errors": [],
     }
 
-    seen_keys: set[Tuple[str, int]] = set()
+    seen_keys: set[Tuple[str, str, int]] = set()
 
     if not BASE_URL:
         stats["ok"] = False
@@ -474,7 +493,11 @@ def collect_live_residential_auctions(
                             continue
                         norm_case = normalize_case_no(raw_case)
                         item_no = _safe_int(row.get("maemulSer"), 1)
-                        key = (norm_case, item_no)
+                        row_court_name = str(row.get("jiwonNm") or "").strip()
+                        row_court_code = str(row.get("boCd") or "").strip().lstrip("B")
+                        key = make_auction_composite_key(
+                            row_court_code, norm_case, item_no, row_court_name
+                        )
                         if key in seen_keys:
                             continue
 
@@ -490,9 +513,27 @@ def collect_live_residential_auctions(
 
                         seen_keys.add(key)
 
-                        # 기존 저장된 매물이면 정밀분석 데이터를 보존하고 기일/최저가/유찰수만 최신화
-                        existing = existing_by_case_item.get(key)
+                        # 기존 저장된 매물이면 복합키(법원코드·사건번호·물건번호) 및 주소·법정동코드 일치 검증 후 최신화
+                        existing = existing_by_composite_key.get(key)
                         if existing is not None:
+                            row_addr = str(row.get("printSt") or row.get("hjguSido") or "").strip()
+                            try:
+                                assert_auction_merge_integrity(
+                                    base_court_code=existing.court_code,
+                                    incoming_court_code=row_court_code,
+                                    base_court_name=existing.court_name,
+                                    incoming_court_name=row_court_name,
+                                    base_lawd_cd=existing.molit.lawd_cd if existing.molit else "",
+                                    base_address=existing.address,
+                                    incoming_address=row_addr,
+                                    case_no=norm_case,
+                                    item_no=item_no,
+                                    context="residential.sync_merge",
+                                )
+                            except AuctionMergeIntegrityError as exc:
+                                stats["merge_mismatch_aborted"] += 1
+                                stats["errors"].append(str(exc))
+                                continue
                             if existing.is_share_sale or existing.filter_status == "EXCLUDED_SHARE_SALE":
                                 stats["excluded_share_sale"] += 1
                                 continue
@@ -525,7 +566,7 @@ def collect_live_residential_auctions(
                             continue
 
                         upsert_property(built)
-                        existing_by_case_item[key] = built
+                        existing_by_composite_key[key] = built
                         stats["inserted_new"] += 1
                         stats["matched_candidates"] += 1
                         stats["by_type"][built.property_type] = stats["by_type"].get(built.property_type, 0) + 1
